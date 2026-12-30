@@ -84,7 +84,7 @@ pub enum Step {
 /// What a pattern uses a variable for.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Usage {
-    /// Shown as it is (or passed to a term, which ignores it).
+    /// Shown as it is.
     Text,
     /// Formatted by `NUMBER()`.
     Number,

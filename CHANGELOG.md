@@ -29,6 +29,9 @@
 - The same panic when the nested term is inside a referenced message, as in
   `m = { -n }`, `-t = { m } { $x }` (#57). The build now skips the accessor with a
   warning, and `new_external` / `validate_ftl` reject the file.
+- A file with a chain of thousands of references made `validate_ftl` overflow the
+  stack and abort. References deeper than 100 levels, which never format, are now
+  rejected (`ContractViolation::ReferencesTooDeep`).
 
 ## 0.10.1
 

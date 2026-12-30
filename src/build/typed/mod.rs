@@ -6,7 +6,7 @@ use std::fmt::Display;
 use crate::build::r#gen::StrExt;
 
 pub use crate::ftl_refs::{Ref, RefKind, Selector, Step, find_steps, refs_and_selectors};
-pub use parse_ast::is_number_key;
+pub use parse_ast::{is_number_key, is_plural_category};
 pub use type_in_comment::{Annotation, annotation};
 
 #[derive(Debug)]

@@ -4,7 +4,9 @@ use std::borrow::Cow;
 
 use crate::build::LangBundle;
 use crate::build::infer::{ById, index};
-use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType, is_number_key};
+use crate::build::typed::{
+    ElementKind, Id, Message, RefKind, VarType, is_number_key, is_plural_category,
+};
 use crate::contract::{ArgumentUse, RefGraph, Resolver, render_elements, split_reference};
 use crate::ftl_refs::{RefsIncompat, Step, Usage, check_refs};
 
@@ -278,6 +280,9 @@ fn argument_clashes(
 ) -> Vec<String> {
     let mut clashes = Vec::new();
     for used in uses {
+        let Some(usage) = &used.usage else {
+            continue; // discarded, so it can't show a wrong text
+        };
         let Some(arg) = msg.variables.iter().find(|v| v.id == used.variable) else {
             continue;
         };
@@ -288,6 +293,13 @@ fn argument_clashes(
         let key = split_reference(&used.owner);
         let source = default_by_id.get(&key);
         let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
+        // The strings the default locale itself selects by in this message.
+        let words: Vec<&str> = source
+            .iter()
+            .flat_map(|s| &s.selectors)
+            .filter(|s| s.variable == arg.id)
+            .flat_map(|s| s.keys.iter().map(String::as_str))
+            .collect();
         let owner = match graph.by_id.get(&key) {
             Some(message) => message.describe(),
             None => format!("term '{}'", used.owner),
@@ -317,7 +329,7 @@ fn argument_clashes(
                 source.describe(),
                 msg.describe(),
             )
-        } else if let Some(misuse) = misuse(arg.typ, &used.usage) {
+        } else if let Some(misuse) = misuse(arg.typ, usage, &words) {
             format!(
                 "${} {misuse} in {owner} but is ({:?}) in {}",
                 arg.id,
@@ -337,12 +349,19 @@ fn argument_clashes(
 /// How `usage` misuses an argument of the type `typ`, giving a wrong text but
 /// no error: `NUMBER()` shows a string as `NUMBER()`, and a selector always
 /// picks its default if the argument can't match another key.
-fn misuse(typ: VarType, usage: &Usage) -> Option<&'static str> {
+///
+/// A plural category such as `[few]` is taken to mean a number, unless it's one
+/// of the `words` a string argument is known to be.
+fn misuse(typ: VarType, usage: &Usage, words: &[&str]) -> Option<&'static str> {
     let (by_number, misuse) = match typ {
         VarType::String => (false, "is used as a number"),
         VarType::Number => (true, "selects by text"),
         // An untyped argument can be either.
         VarType::Any | VarType::Bool => return None,
+    };
+    let matches = |key: &str| match typ {
+        VarType::Number => is_number_key(key),
+        _ => !is_number_key(key) || (is_plural_category(key) && words.contains(&key)),
     };
     let fits = match usage {
         Usage::Text => true,
@@ -351,9 +370,10 @@ fn misuse(typ: VarType, usage: &Usage) -> Option<&'static str> {
         // the same key, the first is picked.
         Usage::Selector { keys, default } => {
             keys.len() == 1
-                || keys.iter().enumerate().any(|(i, key)| {
-                    i != *default && is_number_key(key) == by_number && !keys[..i].contains(key)
-                })
+                || keys
+                    .iter()
+                    .enumerate()
+                    .any(|(i, key)| i != *default && matches(key) && !keys[..i].contains(key))
         }
     };
     (!fits).then_some(misuse)

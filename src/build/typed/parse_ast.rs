@@ -249,6 +249,9 @@ impl AstVariantExt for ast::Variant<&str> {
 /// Whether a number can pick the variant with this key: it's a number, which an
 /// identifier can't start like, or a plural category.
 pub fn is_number_key(key: &str) -> bool {
-    key.starts_with(|c: char| c == '-' || c.is_ascii_digit())
-        || ["zero", "one", "two", "few", "many", "other"].contains(&key)
+    key.starts_with(|c: char| c == '-' || c.is_ascii_digit()) || is_plural_category(key)
+}
+
+pub fn is_plural_category(key: &str) -> bool {
+    ["zero", "one", "two", "few", "many", "other"].contains(&key)
 }

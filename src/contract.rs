@@ -25,6 +25,11 @@ use crate::ftl_refs::{
 /// other function fails to format.
 const KNOWN_FUNCTIONS: &[&str] = &["NUMBER"];
 
+/// How many patterns deep references can go below the accessor's own.
+/// fluent-bundle gives up after 100 placeables, and each level takes one, so
+/// nothing deeper formats. It also keeps the [`Resolver`]'s recursion bounded.
+const MAX_REFERENCE_DEPTH: usize = 100;
+
 /// The compiled contract of one generated message accessor: which message (or
 /// attribute) it resolves, which arguments it fills, and — for structured
 /// messages — the exact `(Element)` marker sequence it splits on.
@@ -187,6 +192,13 @@ pub enum ContractViolation {
         /// `["a", "b", "a"]`. Terms are rendered as `-term`.
         cycle: Vec<String>,
     },
+    /// The message references others through more than 100 levels, which
+    /// fluent-bundle refuses to format.
+    ReferencesTooDeep {
+        /// The accessor's message, rendered as `message` or
+        /// `message.attribute`.
+        message: String,
+    },
     /// A referenced message uses a variable the accessor doesn't pass. A
     /// referenced message sees the caller's arguments, so it would be unfilled
     /// and fail to format.
@@ -306,6 +318,10 @@ impl fmt::Display for ContractViolation {
             Self::CyclicReference { cycle } => {
                 write!(f, "references form a cycle: {}", cycle.join(" -> "))
             }
+            Self::ReferencesTooDeep { message } => write!(
+                f,
+                "the references of '{message}' go more than {MAX_REFERENCE_DEPTH} levels deep",
+            ),
             Self::UnknownVariableInReference {
                 message,
                 reference,
@@ -347,6 +363,7 @@ fn write_owner(f: &mut fmt::Formatter<'_>, owner: &str, attribute: Option<&str>)
 /// - structured messages keep the exact `(Element)` marker sequence;
 /// - every message and term referenced from a validated pattern
 ///   (transitively) is defined, with no reference cycles;
+/// - those references go at most 100 levels deep, all that fluent-bundle formats;
 /// - every function called is `NUMBER()`, the only one the runtime registers;
 /// - a referenced message uses only variables the accessor passes (it sees the
 ///   caller's arguments), and Boolean ones only as selectors that pick different
@@ -595,7 +612,9 @@ pub(crate) struct ArgumentUse {
     /// The pattern that uses it: `message`, `message.attribute` or `-term`.
     pub(crate) owner: String,
     pub(crate) variable: String,
-    pub(crate) usage: Usage,
+    /// What it's used for, or `None` if the result is discarded: a positional
+    /// argument of a term is resolved, but never used.
+    pub(crate) usage: Option<Usage>,
 }
 
 /// Whose arguments a pattern sees at some point.
@@ -613,9 +632,11 @@ enum Sees {
 struct Walk {
     /// The patterns being resolved, for cycle detection.
     stack: Vec<String>,
-    /// The patterns already followed, by what they saw to begin with, and what
-    /// was seen after them.
-    followed: FxHashMap<(String, Sees), Sees>,
+    /// The patterns already followed, by what they saw to begin with and
+    /// whether they were discarded, and what was seen after them.
+    followed: FxHashMap<(String, Sees, bool), Sees>,
+    /// Whether what is being resolved is discarded (see [`ArgumentUse::usage`]).
+    discarded: bool,
     /// Every use of the accessor's arguments.
     uses: Vec<ArgumentUse>,
 }
@@ -651,14 +672,18 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         let mut walk = Walk {
             stack: vec![accessor.clone()],
             followed: FxHashMap::default(),
+            discarded: false,
             uses: Vec::new(),
         };
         self.follow(steps, &accessor, Sees::Accessor, &mut walk);
         for used in walk.uses.iter().filter(|u| u.owner != accessor) {
             if !allowed.contains(&used.variable.as_str()) {
                 self.report(not_passed(used, &accessor));
-            } else if bool_vars.contains(&used.variable.as_str()) && !used.usage.suits_bool() {
-                self.report(misused_bool(used));
+            } else if bool_vars.contains(&used.variable.as_str())
+                && let Some(usage) = &used.usage
+                && !usage.suits_bool()
+            {
+                self.report(misused_bool(used, usage));
             }
         }
         walk.uses
@@ -684,7 +709,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                         walk.uses.push(ArgumentUse {
                             owner: owner.to_string(),
                             variable: name.clone(),
-                            usage: usage.clone(),
+                            usage: (!walk.discarded).then(|| usage.clone()),
                         });
                     }
                     sees
@@ -702,7 +727,9 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 Step::Term {
                     name, arguments, ..
                 } => {
+                    let discarded = std::mem::replace(&mut walk.discarded, true);
                     self.follow(arguments, owner, sees, walk);
+                    walk.discarded = discarded;
                     self.term(name, owner, walk);
                     // This is where fluent-bundle forgets a term's arguments.
                     Sees::Accessor
@@ -775,13 +802,20 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             self.report(ContractViolation::CyclicReference { cycle });
             return sees;
         }
-        if let Some(after) = walk.followed.get(&(key.clone(), sees)) {
+        let state = (key, sees, walk.discarded);
+        if let Some(after) = walk.followed.get(&state) {
             return *after;
         }
-        walk.stack.push(key.clone());
-        let after = self.follow(steps, &key, sees, walk);
+        if walk.stack.len() > MAX_REFERENCE_DEPTH {
+            self.report(ContractViolation::ReferencesTooDeep {
+                message: walk.stack[0].clone(),
+            });
+            return sees;
+        }
+        walk.stack.push(state.0.clone());
+        let after = self.follow(steps, &state.0, sees, walk);
         walk.stack.pop();
-        walk.followed.insert((key, sees), after);
+        walk.followed.insert(state, after);
         after
     }
 }
@@ -806,12 +840,12 @@ fn not_passed(used: &ArgumentUse, accessor: &str) -> ContractViolation {
 /// The violation of using a Boolean argument as something else: as text it
 /// would render "true" or "false", and a selector has to pick different
 /// variants for the two values (see [`Usage::suits_bool`]).
-fn misused_bool(used: &ArgumentUse) -> ContractViolation {
+fn misused_bool(used: &ArgumentUse, usage: &Usage) -> ContractViolation {
     let (message, attribute) = split_reference(&used.owner);
     let message = message.to_string();
     let attribute = attribute.map(str::to_string);
     let variable = used.variable.clone();
-    match &used.usage {
+    match usage {
         Usage::Selector { keys, .. } => ContractViolation::BoolSelectorMismatch {
             message,
             attribute,

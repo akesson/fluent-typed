@@ -32,6 +32,8 @@ struct Pieces {
     leaves: &'static [&'static str],
     /// The arguments terms are called with.
     calls: &'static [&'static str],
+    /// Positional arguments terms are called with.
+    positional: &'static [&'static str],
     /// The variable of selects that have references in their variants. Which
     /// variant is picked isn't known when checking, so with these a message can
     /// be rejected for a variant that isn't used.
@@ -103,10 +105,19 @@ fn pattern(rng: &mut Rng, pieces: &Pieces, is_term: &[bool], first: usize, leave
             if !is_term[i] {
                 return format!("{{ m{i}{} }}", rng.pick(&["", "", ".a"]));
             }
+            // The accessor's own pattern can't use a `(Bool)` like this.
+            if first > 0 && leaves && rng.below(6) == 0 {
+                let argument = rng.pick(pieces.positional);
+                return format!("{{ -t{i}({argument}) }}");
+            }
             match rng.below(6) {
                 0 => format!("{{ -t{i}.a ->\n    [x] X\n   *[y] Y\n}}"),
                 // A term in the arguments is resolved first.
-                1 => format!("{{ -t{i}(-t{i}) }}"),
+                1 => {
+                    let argument = first + rng.below(left);
+                    let kind = if is_term[argument] { "-t" } else { "m" };
+                    format!("{{ -t{i}({kind}{argument}) }}")
+                }
                 _ => format!("{{ -t{i}{} }}", rng.pick(pieces.calls)),
             }
         })
@@ -158,6 +169,7 @@ fn a_translation_is_accepted_exactly_when_it_renders_well() {
     let pieces = Pieces {
         leaves: BOOL_LEAVES,
         calls: BOOL_CALLS,
+        positional: &["$on", "$x", "NUMBER($on), on: 7"],
         nested_selects: None,
     };
     let mut rng = Rng(1);
@@ -178,6 +190,7 @@ fn an_accepted_translation_with_nested_selects_renders_well() {
         let pieces = Pieces {
             leaves: BOOL_LEAVES,
             calls: BOOL_CALLS,
+            positional: &["$on", "$x", "NUMBER($on), on: 7"],
             nested_selects: Some(var),
         };
         let mut rng = Rng(2);
@@ -203,6 +216,7 @@ const TYPED: Pieces = Pieces {
         "{ $n ->\n    [word] P\n   *[thing] Q\n}",
     ],
     calls: &["", "(n: 7)", "(n: \"own\")"],
+    positional: &["$n", "NUMBER($n)", "$n, n: 7"],
     nested_selects: None,
 };
 
@@ -434,4 +448,61 @@ fn only_the_first_of_duplicate_definitions_counts() {
         counts[usize::from(alone.0)] += 1;
     }
     assert!(counts.iter().all(|n| *n > SAMPLES / 20), "{counts:?}");
+}
+
+#[test]
+fn plural_words_the_default_locale_uses_as_strings_are_strings() {
+    let en = "# $size (String)\nlabel = { $size ->\n    [few] a few\n   *[many] many\n}\n\
+              status = { label }\n";
+    let few = |ftl: &str| render(ftl, "size", "few".into()).unwrap();
+    assert_eq!(few(en), "a few");
+    let (generated, warnings) = analyze(&[("en", en)]);
+    assert!(generated && warnings.is_empty(), "{warnings:?}");
+
+    // A translation can use the same words, but not others: they mean a number.
+    let fr = |key: &str| {
+        format!("label = {{ $size ->\n    [{key}] peu\n   *[other] x\n}}\nstatus = {{ label }}\n")
+    };
+    assert_eq!(few(&fr("few")), "peu");
+    assert!(analyze(&[("en", en), ("fr", &fr("few"))]).0);
+    for key in ["one", "1"] {
+        assert!(!analyze(&[("en", en), ("fr", &fr(key))]).0, "{key}");
+    }
+}
+
+#[test]
+fn what_is_only_passed_to_a_term_by_position_is_ignored() {
+    // fluent-bundle resolves positional term arguments, then discards them.
+    for argument in ["$on", "m", "-u", "NUMBER($on)"] {
+        let ftl = format!(
+            "-label = Feature\n-n = N\n-u = {{ -n }} {{ $on }}\nm = {{ $on }}\n\
+             state = {{ -label({argument}) }}\nstatus = {{ state }}\n"
+        );
+        assert!(bool_is_fine(&ftl), "{ftl}");
+        assert!(bool_is_accepted(&ftl), "{ftl}");
+        // It still has to be passed.
+        let unknown = ftl.replace("$on", "$gone");
+        assert!(render(&unknown, "on", "true".into()).is_err());
+        assert!(!bool_is_accepted(&unknown), "{unknown}");
+    }
+}
+
+/// `status` referencing `length` messages, each through the one before it.
+fn chain(length: usize) -> String {
+    let links: String = (1..length)
+        .map(|i| format!("m{} = {{ m{i} }}\n", i - 1))
+        .collect();
+    format!("status = {{ m0 }}\n{links}m{} = x\n", length - 1)
+}
+
+#[test]
+fn a_chain_of_references_is_accepted_as_deep_as_fluent_formats_it() {
+    for length in [1, 50, 99, 100, 101, 102, 300] {
+        let ftl = chain(length);
+        let formats = render(&ftl, "on", "true".into()).is_ok();
+        assert_eq!(formats, length <= 100, "{length}");
+        assert_eq!(bool_is_accepted(&ftl), formats, "{length}");
+    }
+    // Rejected, rather than overflowing the stack.
+    assert!(!bool_is_accepted(&chain(50_000)));
 }
