@@ -205,10 +205,12 @@ pub enum ContractViolation {
         /// `["a", "b", "a"]`. Terms are rendered as `-term`.
         cycle: Vec<String>,
     },
-    /// The message can have more than 100 placeables, counting those of the
-    /// messages and terms it references, or references others in so many
-    /// combinations that they can't be checked. fluent-bundle refuses to format
-    /// either.
+    /// The message can have more than 100 placeables, which fluent-bundle refuses
+    /// to format, or references others in too many combinations to check.
+    ///
+    /// The placeables of the messages and terms it references count too. Of each
+    /// select, the variant with the most counts, even if two selects never pick
+    /// those at the same time.
     TooComplex {
         /// The accessor's message, rendered as `message` or
         /// `message.attribute`.
@@ -335,8 +337,9 @@ impl fmt::Display for ContractViolation {
             }
             Self::TooComplex { message } => write!(
                 f,
-                "'{message}' is too complex to format: it can have at most {MAX_PLACEABLES} \
-                 placeables, counting those of the messages and terms it references",
+                "'{message}' can be too complex to format: at most {MAX_PLACEABLES} placeables are \
+                 allowed, counting those of the messages and terms it references, and the \
+                 variant of each select that has the most",
             ),
             Self::UnknownVariableInReference {
                 message,
@@ -793,6 +796,30 @@ impl Findings {
         }
     }
 
+    /// Every use of the accessor's arguments, once its pattern is resolved.
+    fn into_uses(self) -> Vec<ArgumentUse> {
+        let text = Rc::new(Usage::Text);
+        let shown = self.shown.into_iter().map(|(variable, route)| {
+            let usage = text.clone();
+            (variable, Some(Use { usage, route }))
+        });
+        self.uses
+            .into_iter()
+            .chain(shown)
+            .map(|(variable, used)| ArgumentUse {
+                owner: variable.owner.to_string(),
+                variable: variable.name.to_string(),
+                used,
+            })
+            .collect()
+    }
+
+    /// Add to the count of placeables. It can double at each level of references,
+    /// so it saturates.
+    fn add_placeables(&mut self, placeables: usize) {
+        self.placeables = self.placeables.saturating_add(placeables);
+    }
+
     /// Without the arguments of the term that was resolved.
     fn without_term_arguments(&self) -> Self {
         let uses = self.uses.iter().filter(|(v, _)| !v.of_term);
@@ -838,10 +865,17 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         elements: &[(&str, RefKind)],
     ) -> Vec<ArgumentUse> {
         let accessor = render_reference(message, attribute);
-        let uses = self.uses(message, attribute, steps);
-        if self.placeables(&accessor, steps, elements) > MAX_PLACEABLES {
+        let found = self.resolve(&accessor, steps);
+        // A structured message is formatted in parts, split at its markers.
+        let placeables = if elements.is_empty() {
+            found.placeables
+        } else {
+            self.most_placeables(&accessor, steps, elements)
+        };
+        if placeables > MAX_PLACEABLES {
             self.too_complex();
         }
+        let uses = found.into_uses();
         for used in uses.iter().filter(|u| u.owner != accessor) {
             if !allowed.contains(&used.variable.as_str()) {
                 self.report(not_passed(used, &accessor));
@@ -859,6 +893,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
 
     /// Every use of the accessor's arguments by the pattern of `message` (or
     /// its `attribute`) and what it references.
+    #[cfg(feature = "build")]
     pub(crate) fn uses(
         &mut self,
         message: &str,
@@ -866,29 +901,19 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         steps: &[Step],
     ) -> Vec<ArgumentUse> {
         let accessor = render_reference(message, attribute);
-        self.stack = vec![accessor.clone()];
-        self.budget += MAX_FINDINGS_PER_ACCESSOR;
-        let found = self.follow(steps, &accessor.into(), Sees::Accessor);
-        let text = Rc::new(Usage::Text);
-        let shown = found.shown.into_iter().map(|(variable, route)| {
-            let usage = text.clone();
-            (variable, Some(Use { usage, route }))
-        });
-        found
-            .uses
-            .into_iter()
-            .chain(shown)
-            .map(|(variable, used)| ArgumentUse {
-                owner: variable.owner.to_string(),
-                variable: variable.name.to_string(),
-                used,
-            })
-            .collect()
+        self.resolve(&accessor, steps).into_uses()
     }
 
-    /// How many placeables fluent-bundle counts at most in one go: a structured
-    /// message is formatted in parts, split at its `(Element)` markers.
-    fn placeables(
+    /// Resolve the whole pattern of `accessor`.
+    fn resolve(&mut self, accessor: &str, steps: &[Step]) -> Findings {
+        self.stack = vec![accessor.to_string()];
+        self.budget += MAX_FINDINGS_PER_ACCESSOR;
+        self.pattern(steps, &accessor.into(), Sees::Accessor)
+    }
+
+    /// How many placeables the largest part of a structured message has, which is
+    /// split at its `(Element)` markers.
+    fn most_placeables(
         &mut self,
         accessor: &str,
         steps: &[Step],
@@ -953,7 +978,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         let mut found = self.follow(steps, owner, sees);
         // What's nested in a placeable or passed as an argument doesn't count.
         let own = steps.iter().filter(|step| **step != Step::Text).count();
-        found.placeables = found.placeables.saturating_add(own);
+        found.add_placeables(own);
         found
     }
 
@@ -964,7 +989,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         for step in steps {
             let part = self.step(step, owner, found.sees);
             found.sees = part.sees;
-            found.placeables = found.placeables.saturating_add(part.placeables);
+            found.add_placeables(part.placeables);
             if self.spend(part.len()) {
                 found.add(&part, steps.len() == 1);
             }
@@ -1017,7 +1042,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 for (i, argument) in positional.iter().enumerate() {
                     let argument = self.argument(std::slice::from_ref(argument), owner, found.sees);
                     found.sees = argument.sees;
-                    found.placeables = found.placeables.saturating_add(argument.placeables);
+                    found.add_placeables(argument.placeables);
                     // `NUMBER()` only uses its first argument.
                     match (name.as_str(), i) {
                         ("NUMBER", 0) => {
@@ -1029,7 +1054,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 }
                 let named = self.argument(named, owner, found.sees);
                 found.sees = named.sees;
-                found.placeables = found.placeables.saturating_add(named.placeables);
+                found.add_placeables(named.placeables);
                 found.add(&named, false);
             }
             Step::Term {
@@ -1041,7 +1066,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 let discarded = self.argument(positional, owner, sees);
                 found.add_discarded(&discarded);
                 let term = self.term(name, owner);
-                found.placeables = discarded.placeables.saturating_add(term.placeables);
+                found.add_placeables(discarded.placeables);
+                found.add_placeables(term.placeables);
                 if self.spend(term.len()) {
                     found.add(&term.without_term_arguments(), true);
                 }
@@ -1049,7 +1075,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 for (parameter, argument) in named {
                     let argument = self.argument(argument, owner, sees);
                     sees = argument.sees;
-                    found.placeables = found.placeables.saturating_add(argument.placeables);
+                    found.add_placeables(argument.placeables);
                     if self.spend(Findings::argument_len(&argument, &term, parameter)) {
                         found.add_argument(&argument, &term, parameter);
                     }
@@ -1081,7 +1107,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     found.add_variants(&variants);
                 }
                 let most = variants.iter().map(|variant| variant.placeables).max();
-                found.placeables = selector.placeables.saturating_add(most.unwrap_or(0));
+                found.add_placeables(selector.placeables);
+                found.add_placeables(most.unwrap_or(0));
                 let sees = variants.iter().map(|variant| variant.sees);
                 found.sees = sees
                     .reduce(|a, b| if a == b { a } else { Sees::Either })

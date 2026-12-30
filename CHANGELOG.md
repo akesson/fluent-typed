@@ -37,7 +37,8 @@
 - A file with a chain of thousands of references made `validate_ftl` overflow the
   stack and abort. It is now rejected.
 - A message with more than 100 placeables (`{ … }`), counting those of the
-  messages and terms it references, never formats, so its accessor panicked. The
+  messages and terms it references, never formats, so its accessor panicked. Of
+  each select, the variant with the most counts. The
   build now skips it with a warning, and `new_external` / `validate_ftl` reject the
   file (`ContractViolation::TooComplex`) (#62).
 
