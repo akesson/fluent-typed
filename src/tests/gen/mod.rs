@@ -3,6 +3,7 @@
 #![allow(unused, clippy::derivable_impls)]
 mod attrib_only_gen;
 mod complex_gen;
+mod mixed_args_gen;
 mod msg_element_gen;
 mod msg_number_gen;
 mod msg_reference_gen;
@@ -66,4 +67,15 @@ fn referenced_arguments_are_passed_through() {
     let inlined = ftl.replace("{ greeting } Welcome", "Welcome { $name }");
     assert_ne!(inlined, ftl);
     L10nLanguage::new_external("en", inlined).unwrap();
+}
+
+#[test]
+fn mixed_argument_types_are_passed_on() {
+    let strs = mixed_args_gen::L10n::En.load();
+    let plain = |s: String| s.replace(['\u{2068}', '\u{2069}'], "");
+    assert_eq!(plain(strs.msg_own("s", 2, true, "x", 3)), "s 2 on x 3");
+    assert_eq!(plain(strs.msg_own_attr("x", "s")), "x s");
+    assert_eq!(plain(strs.msg_inferred("s", 1.5)), "s 1.5");
+    let parts = strs.msg_structured(1, String::from("s"));
+    assert_eq!(plain(parts.to_string()), "1  s");
 }

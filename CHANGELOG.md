@@ -14,6 +14,7 @@
   of these arguments, such as `NUMBER($name)` for a `(String)`, skips it too.
 
 ### Fixed
+- An accessor with both a `(String)` and an untyped argument didn't compile.
 - A `(Bool)` argument used outside a `[true]`/`[false]` selector in a
   *referenced* message, or in a term after a nested term, rendered as the text
   `true` or `false`; a referenced selector that doesn't tell the values apart

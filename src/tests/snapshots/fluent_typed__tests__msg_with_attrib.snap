@@ -155,7 +155,7 @@ impl L10nLanguage {
     }
     pub fn msg_hello_tooltip<'a, F0: Into<FluentValue<'a>>>(&self, user_name: F0) -> String {
         let mut _args = FluentArgs::new();
-        _args.set("userName", user_name);
+        _args.set("userName", user_name.into());
         self.0.attr("hello", "tooltip", Some(_args)).unwrap()
     }
 }

@@ -138,7 +138,7 @@ impl L10nLanguage {
 
     pub fn msg_key<'a, F0: Into<FluentValue<'a>>>(&self, var: F0) -> String {
         let mut _args = FluentArgs::new();
-        _args.set("var", var);
+        _args.set("var", var.into());
         self.0.msg("key", Some(_args)).unwrap()
     }
 }
