@@ -11,6 +11,7 @@ mod error;
 pub(crate) mod ftl_refs;
 mod l10n_bundle;
 mod l10n_language_vec;
+mod nesting;
 mod structured;
 
 pub use contract::{ContractViolation, ElementContract, MessageContract, validate_ftl};

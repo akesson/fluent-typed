@@ -38,6 +38,10 @@
   stack and abort. References deeper than 100 levels, which never format, are now
   rejected (`ContractViolation::ReferencesTooComplex`).
 
+- A few KB of nested `{` or `(` in an external file overflowed the stack and
+  aborted the app. `new_external`, `validate_ftl`, `L10nBundle::new` and the build
+  now reject files that nest more than 100 levels deep, which never format (#63).
+
 ## 0.10.1
 
 ### Upgrading from 0.10.0

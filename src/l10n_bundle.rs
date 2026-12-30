@@ -4,6 +4,7 @@ use fluent_syntax::ast::{Expression, InlineExpression, Pattern, PatternElement};
 use unic_langid::LanguageIdentifier;
 
 use crate::error::L10nError;
+use crate::nesting::check_nesting;
 use crate::structured::Segment;
 
 /// The Fluent messages of one language, looked up by id.
@@ -73,6 +74,7 @@ impl L10nBundle {
         bundle
             .add_builtins()
             .map_err(|e| L10nError::Builtins(format!("{e:?}")))?;
+        check_nesting(&ftl)?;
         let resource = FluentResource::try_new(ftl).map_err(|(_, errors)| {
             L10nError::ResourceParse(errors.iter().map(|e| format!("{e:?}")).collect())
         })?;

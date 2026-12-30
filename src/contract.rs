@@ -22,6 +22,7 @@ use crate::error::L10nError;
 use crate::ftl_refs::{
     RefKind, RefsIncompat, Route, Step, Usage, Use, check_refs, find_steps, refs_and_selectors,
 };
+use crate::nesting::check_nesting;
 
 /// The functions the runtime registers: fluent-bundle's builtins. Calling any
 /// other function fails to format.
@@ -388,6 +389,7 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
     // copy made, because `L10nError::InvalidUtf8` carries a `FromUtf8Error`.
     let ftl = std::str::from_utf8(bytes)
         .map_err(|_| L10nError::InvalidUtf8(String::from_utf8(bytes.to_vec()).unwrap_err()))?;
+    check_nesting(ftl)?;
     let resource = match parser::parse(ftl) {
         Ok(resource) => resource,
         Err((_, errors)) => {
