@@ -231,6 +231,9 @@ impl L10nLanguage {
         s: F0,
         x: F1,
     ) -> String {
+        // Shown as part of this message, so not unused.
+        let _ = Self::msg_text::<&str>;
+        let _ = Self::msg_untyped::<&str>;
         let mut _args = FluentArgs::new();
         _args.set("s", s.as_ref());
         _args.set("x", x.into());

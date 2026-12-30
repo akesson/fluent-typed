@@ -12,6 +12,10 @@
   as `$user-name` and `$user_name` that become the same parameter), the message is
   skipped with a warning naming both. Every locale is checked: a translation that needs another type for one
   of these arguments, such as `NUMBER($name)` for a `(String)`, skips it too.
+- A message that is only shown through another message, in any locale, no longer
+  gets a "never used" compiler warning: with `welcome = { greeting }`, the
+  accessor of `welcome` now contains `let _ = Self::msg_greeting;`. If `welcome`
+  is unused too, both are reported.
 
 ### Fixed
 - An accessor with both a `(String)` and an untyped argument didn't compile.
