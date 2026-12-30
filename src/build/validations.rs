@@ -240,6 +240,7 @@ fn unresolved_references(
             // `(Element)` variables aren't among these: they are never passed.
             &contract.vars,
             &contract.bool_vars,
+            &contract.elements,
         );
         let clashes = argument_clashes(msg, &uses, locale, &words, default_by_id);
         let violations = resolver.into_violations();
