@@ -546,6 +546,113 @@ fn an_argument_passed_on_to_a_term_is_judged_by_what_the_term_does_with_it() {
     assert!(!analyze(&[("en", en), ("fr", &fr("1"))]).0);
 }
 
+#[test]
+fn a_value_passed_on_is_accepted_exactly_when_it_works_as_text() {
+    // How `$n` gets into the value: alone, or with other text.
+    let values = [
+        "v = { $n }",
+        "w = { $n }\nv = { w }",
+        "v = the { $n }",
+        "v = { \"a\" }{ $n }",
+        "w = the { $n }\nv = { w }",
+    ];
+    // What is done with the value: by a term, directly or through another
+    // one, or by `NUMBER()`.
+    let select = |a: &str, b: &str| format!("{{ $x ->\n    [{a}] A\n   *[{b}] B\n}}");
+    let mut bodies = vec![
+        "unused".to_string(),
+        "{ $x }".to_string(),
+        "{ NUMBER($x) }".to_string(),
+        "{ $x ->\n   *[other] only\n}".to_string(),
+    ];
+    for (a, b) in [
+        ("male", "other"),
+        ("few", "many"),
+        ("one", "other"),
+        ("1", "other"),
+        ("true", "false"),
+    ] {
+        bodies.push(select(a, b));
+    }
+    let mut routes: Vec<String> = Vec::new();
+    for body in &bodies {
+        routes.push(format!("-t = {body}\nstatus = {{ -t(x: v) }}\n"));
+        routes.push(format!(
+            "-u = {body}\np = {{ $x }}\n-t = {{ -u(x: p) }}\nstatus = {{ -t(x: v) }}\n"
+        ));
+        routes.push(format!(
+            "-u = {body}\np = a {{ $x }}\n-t = {{ -u(x: p) }}\nstatus = {{ -t(x: v) }}\n"
+        ));
+    }
+    routes.push("status = { NUMBER(v) }\n".to_string());
+    routes.push("status = { NUMBER(1, v) }\n".to_string());
+
+    let types: [(&str, Vec<FluentValue>); 3] = [
+        (
+            "String",
+            ["male", "few", "one", "true", "?"]
+                .map(FluentValue::from)
+                .to_vec(),
+        ),
+        ("Number", vec![1.into(), 5.into()]),
+        ("Bool", vec!["true".into(), "false".into()]),
+    ];
+    let mut counts = [0, 0];
+    for value in values {
+        for route in &routes {
+            let fr = format!("{value}\n{route}");
+            for (typ, given) in &types {
+                let shown: Vec<String> = given
+                    .iter()
+                    .map(|v| render(&fr, "n", v.clone()).unwrap())
+                    .collect();
+                let selects = route.contains("] A");
+                let works = !shown.iter().any(|s| s.contains("NUMBER()"))
+                    && !(*typ == "Bool" && shown.iter().any(|s| s.contains("true")))
+                    && !(selects && shown.iter().all(|s| *s == shown[0]));
+                let en = match *typ {
+                    "Bool" => {
+                        "# $n (Bool)\na = { $n ->\n    [true] y\n   *[false] n\n}\nstatus = { a }\n"
+                            .to_string()
+                    }
+                    _ => format!("# $n ({typ})\na = {{ $n }}\nstatus = {{ a }}\n"),
+                };
+                let (generated, warnings) = analyze(&[("en", &en), ("fr", &fr)]);
+                assert_eq!(
+                    generated, works,
+                    "({typ}) shows {shown:?}\n{fr}\n{warnings:?}"
+                );
+                counts[usize::from(works)] += 1;
+            }
+        }
+    }
+    assert!(counts.iter().all(|n| *n > 50), "{counts:?}");
+}
+
+#[test]
+fn a_discarded_reference_does_not_decide_a_type() {
+    let ftl = "# $n (String)\na = { $n }\n# $n (Number)\nb = { $n }\n# $n (Element)\nc = { $n }\n\
+               -label = Files\n";
+    for status in [
+        "{ -label(b) } { a }",
+        "{ a } { -label(b) }",
+        "{ -label(c) } { a }",
+    ] {
+        let ftl = format!("{ftl}status = {status}\n");
+        assert!(render(&ftl, "n", "x".into()).is_ok());
+        let langs = [LangBundle::from_ftl(&ftl, "en.ftl", "en", true).unwrap()];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(
+            analyzed.common.contains(&Id::new_msg("status")),
+            "{:?}",
+            analyzed.warnings
+        );
+        let messages = &langs[0].messages;
+        let status = messages.iter().find(|m| m.id.message == "status").unwrap();
+        assert_eq!(status.variables[0].typ, VarType::String);
+    }
+}
+
 /// `status` referencing `length` messages, each through the one before it.
 fn chain(length: usize) -> String {
     let links: String = (1..length)
@@ -560,6 +667,12 @@ fn a_chain_of_references_is_accepted_as_deep_as_fluent_formats_it() {
         let ftl = chain(length);
         let formats = render(&ftl, "on", "true".into()).is_ok();
         assert_eq!(formats, length <= 100, "{length}");
+        assert_eq!(bool_is_accepted(&ftl), formats, "{length}");
+    }
+    // Also through a term's named argument.
+    for length in [98, 99, 100, 101] {
+        let ftl = chain(length).replace("status = { m0 }", "-t = done\nstatus = { -t(x: m0) }");
+        let formats = render(&ftl, "on", "true".into()).is_ok();
         assert_eq!(bool_is_accepted(&ftl), formats, "{length}");
     }
     // Also when the deep part was reached by a shorter route before.

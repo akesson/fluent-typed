@@ -59,6 +59,8 @@ impl Selector {
 /// follows the steps to know whose arguments a variable is.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Step {
+    /// Literal text.
+    Text,
     Variable {
         name: String,
         usage: Usage,
@@ -74,8 +76,11 @@ pub enum Step {
     },
     /// A message reference; the name is as for [`Ref`].
     Message(String),
-    /// A function call. Its arguments are the steps after it.
-    Function(String),
+    Function {
+        name: String,
+        positional: Vec<Step>,
+        named: Vec<Step>,
+    },
     /// The selector, then *one* of the variants.
     Select {
         selector: Vec<Step>,
@@ -84,7 +89,7 @@ pub enum Step {
 }
 
 /// What a pattern uses a variable for.
-#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub enum Usage {
     /// Shown as it is.
     Text,
@@ -98,17 +103,36 @@ pub enum Usage {
     },
 }
 
-impl Usage {
+/// How a value gets to where it's used.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
+pub enum Route {
+    /// As the variable itself.
+    Direct,
+    /// Through a message, as in `-t(x: m)` with `m = { $n }`, which makes even a
+    /// number a string.
+    AsText,
+    /// Through a message that has more in it, as in `m = the { $n }`.
+    InText,
+}
+
+/// What a variable is used for, and how its value gets there.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+pub struct Use {
+    pub usage: Usage,
+    pub route: Route,
+}
+
+impl Use {
     /// Whether a Boolean argument can be used like this: only in a selector,
     /// where its two values pick different variants. One key is enough, unless
     /// it's the default's: that variant is also what the other value picks.
     pub fn suits_bool(&self) -> bool {
-        let Self::Selector { keys, default } = self else {
+        let Usage::Selector { keys, default } = &self.usage else {
             return false;
         };
         let picked = |value: &str| keys.iter().position(|k| k == value).unwrap_or(*default);
         // With only a default, no distinction is meant.
-        keys.len() == 1 || picked("true") != picked("false")
+        keys.len() == 1 || (self.route != Route::InText && picked("true") != picked("false"))
     }
 }
 
@@ -145,7 +169,8 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
                 } => (name, RefKind::TermAttribute),
                 Step::Term { name, .. } => (name, RefKind::Term),
                 Step::Message(name) => (name, RefKind::Message),
-                Step::Function(name) => (name, RefKind::Function),
+                Step::Function { name, .. } => (name, RefKind::Function),
+                Step::Text => continue,
                 Step::Select { selector, variants } => {
                     visit(selector, refs, selectors);
                     for variant in variants {
@@ -158,14 +183,22 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
                 name: name.clone(),
                 kind,
             });
-            if let Step::Term {
-                positional, named, ..
-            } = step
-            {
-                visit(positional, refs, selectors);
-                for (_, argument) in named {
-                    visit(argument, refs, selectors);
+            match step {
+                Step::Term {
+                    positional, named, ..
+                } => {
+                    visit(positional, refs, selectors);
+                    for (_, argument) in named {
+                        visit(argument, refs, selectors);
+                    }
                 }
+                Step::Function {
+                    positional, named, ..
+                } => {
+                    visit(positional, refs, selectors);
+                    visit(named, refs, selectors);
+                }
+                _ => {}
             }
         }
     }
@@ -176,8 +209,9 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
 
 fn pattern_steps(pattern: &ast::Pattern<&str>, steps: &mut Vec<Step>) {
     for element in &pattern.elements {
-        if let ast::PatternElement::Placeable { expression } = element {
-            expression_steps(expression, steps);
+        match element {
+            ast::PatternElement::Placeable { expression } => expression_steps(expression, steps),
+            ast::PatternElement::TextElement { .. } => steps.push(Step::Text),
         }
     }
 }
@@ -243,26 +277,31 @@ fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut 
             });
         }
         ast::InlineExpression::FunctionReference { id, arguments } => {
-            steps.push(Step::Function(id.name.to_owned()));
+            let (mut positional, mut named) = (Vec::new(), Vec::new());
             let usage = if id.name == "NUMBER" {
                 Usage::Number
             } else {
                 Usage::Text
             };
             for argument in &arguments.positional {
-                inline_steps(argument, usage.clone(), steps);
+                inline_steps(argument, usage.clone(), &mut positional);
             }
             // The named ones are options.
             for argument in &arguments.named {
-                inline_steps(&argument.value, Usage::Text, steps);
+                inline_steps(&argument.value, Usage::Text, &mut named);
             }
+            steps.push(Step::Function {
+                name: id.name.to_owned(),
+                positional,
+                named,
+            });
         }
         ast::InlineExpression::MessageReference { id, attribute } => {
             steps.push(Step::Message(reference_name(id, attribute.as_ref())));
         }
         ast::InlineExpression::Placeable { expression } => expression_steps(expression, steps),
         ast::InlineExpression::StringLiteral { .. }
-        | ast::InlineExpression::NumberLiteral { .. } => {}
+        | ast::InlineExpression::NumberLiteral { .. } => steps.push(Step::Text),
     }
 }
 

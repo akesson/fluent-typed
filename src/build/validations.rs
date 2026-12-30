@@ -8,7 +8,9 @@ use crate::build::typed::{
     ElementKind, Id, Message, RefKind, VarType, is_number_key, is_plural_category,
 };
 use crate::contract::{ArgumentUse, RefGraph, Resolver, render_elements, split_reference};
-use crate::ftl_refs::{RefsIncompat, Step, Usage, check_refs};
+use crate::ftl_refs::{
+    RefsIncompat, Route, Selector, Step, Usage, Use, check_refs, refs_and_selectors,
+};
 
 /// The build's [`RefGraph`] for one locale: the references collected while
 /// parsing, so the check needs no second parse.
@@ -170,7 +172,7 @@ impl Analyzed {
                         msg.location(),
                         conflicts.join("; "),
                     )],
-                    None => unresolved_references(msg, &contract, &graphs, &default_by_id),
+                    None => unresolved_references(msg, &contract, &graphs, default, &default_by_id),
                 };
                 if problems.is_empty() {
                     common.insert(id.clone());
@@ -221,6 +223,7 @@ fn unresolved_references(
     msg: &Message,
     contract: &Contract,
     graphs: &[BuildGraph],
+    default: &LangBundle,
     default_by_id: &ById,
 ) -> Vec<String> {
     let id = &msg.id;
@@ -239,7 +242,7 @@ fn unresolved_references(
             &contract.vars,
             &contract.bool_vars,
         );
-        let clashes = argument_clashes(msg, &uses, graph, default_by_id);
+        let clashes = argument_clashes(msg, &uses, graph, default, default_by_id);
         let violations = resolver.into_violations();
         if violations.is_empty() {
             if !clashes.is_empty() {
@@ -276,11 +279,12 @@ fn argument_clashes(
     msg: &Message,
     uses: &[ArgumentUse],
     graph: &BuildGraph,
+    default: &LangBundle,
     default_by_id: &ById,
 ) -> Vec<String> {
     let mut clashes = Vec::new();
     for used in uses {
-        let Some(usage) = &used.usage else {
+        let Some(how) = &used.used else {
             continue; // discarded, so it can't show a wrong text
         };
         let Some(arg) = msg.variables.iter().find(|v| v.id == used.variable) else {
@@ -293,10 +297,18 @@ fn argument_clashes(
         let key = split_reference(&used.owner);
         let source = default_by_id.get(&key);
         let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
-        // The strings the default locale itself selects by in this message.
-        let words: Vec<&str> = source
+        // The strings the default locale itself selects by there.
+        let selectors: Vec<Selector> = match (source, used.owner.strip_prefix('-')) {
+            (Some(source), _) => source.selectors.clone(),
+            (None, Some(term)) => default
+                .term_steps
+                .get(term)
+                .map(|steps| refs_and_selectors(steps).1)
+                .unwrap_or_default(),
+            (None, None) => vec![],
+        };
+        let words: Vec<&str> = selectors
             .iter()
-            .flat_map(|s| &s.selectors)
             .filter(|s| s.variable == arg.id)
             .flat_map(|s| s.keys.iter().map(String::as_str))
             .collect();
@@ -329,7 +341,7 @@ fn argument_clashes(
                 source.describe(),
                 msg.describe(),
             )
-        } else if let Some(misuse) = misuse(arg.typ, usage, &words) {
+        } else if let Some(misuse) = misuse(arg.typ, how, &words) {
             format!(
                 "${} {misuse} in {owner} but is ({:?}) in {}",
                 arg.id,
@@ -346,26 +358,33 @@ fn argument_clashes(
     clashes
 }
 
-/// How `usage` misuses an argument of the type `typ`, giving a wrong text but
+/// How `used` misuses an argument of the type `typ`, giving a wrong text but
 /// no error: `NUMBER()` shows a string as `NUMBER()`, and a selector always
 /// picks its default if the argument can't match another key.
 ///
 /// A plural category such as `[few]` is taken to mean a number, unless it's one
 /// of the `words` a string argument is known to be.
-fn misuse(typ: VarType, usage: &Usage, words: &[&str]) -> Option<&'static str> {
-    let (by_number, misuse) = match typ {
-        VarType::String => (false, "is used as a number"),
-        VarType::Number => (true, "selects by text"),
-        // An untyped argument can be either.
-        VarType::Any | VarType::Bool => return None,
+fn misuse(typ: VarType, used: &Use, words: &[&str]) -> Option<&'static str> {
+    // Whether the value is a number there, if that's known.
+    let is_number = match (used.route, typ) {
+        (_, VarType::Bool) => return None,
+        (Route::Direct, VarType::Any) => return None,
+        (Route::Direct, VarType::Number) => true,
+        (Route::Direct, VarType::String) | (Route::AsText | Route::InText, _) => false,
     };
-    let matches = |key: &str| match typ {
-        VarType::Number => is_number_key(key),
-        _ => !is_number_key(key) || (is_plural_category(key) && words.contains(&key)),
+    let matches = |key: &str| match (used.route, typ) {
+        (Route::Direct, VarType::Number) => is_number_key(key),
+        (Route::Direct, _) => {
+            !is_number_key(key) || (is_plural_category(key) && words.contains(&key))
+        }
+        // It's text, so a plural category is a word like any other, but a
+        // number is neither.
+        (Route::AsText, VarType::Number) | (Route::InText, _) => false,
+        (Route::AsText, _) => !is_number_key(key) || is_plural_category(key),
     };
-    let fits = match usage {
+    let fits = match &used.usage {
         Usage::Text => true,
-        Usage::Number => by_number,
+        Usage::Number => is_number,
         // With only a default, no distinction is meant. Of two variants with
         // the same key, the first is picked.
         Usage::Selector { keys, default } => {
@@ -376,7 +395,14 @@ fn misuse(typ: VarType, usage: &Usage, words: &[&str]) -> Option<&'static str> {
                     .any(|(i, key)| i != *default && matches(key) && !keys[..i].contains(key))
         }
     };
-    (!fits).then_some(misuse)
+    if fits {
+        return None;
+    }
+    Some(match (used.route, is_number) {
+        (Route::Direct, true) => "selects by text",
+        (Route::Direct, false) => "is used as a number",
+        _ => "is passed on as text that can't be used that way",
+    })
 }
 
 /// Warn about messages that exist in non-default locales but are absent from
