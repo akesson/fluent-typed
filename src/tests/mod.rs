@@ -474,3 +474,66 @@ structured = { $x } { $icon } { $s }
 "#;
     assert_gen("mixed_args", "mixed_args", ftl);
 }
+
+/// An accessor uses the accessors of the messages it shows, whatever their
+/// arguments: directly, through a term, or through a message that isn't
+/// generated, but not beyond a message that is.
+#[test]
+fn shown_messages() {
+    let ftl = r#"plain = Text
+# $n (Number)
+number = { $n } files
+# $s (String)
+text = Hi { $s }
+# $b (Bool)
+flag = { $b ->
+    [true] on
+   *[false] off
+}
+untyped = Any { $x }
+# $n (Number)
+# $s (String)
+mixed = { $n } { $s } { $x }
+# $icon (Element)
+structured = Click { $icon } now
+    .tip = Tip { $x }
+in-term = Term
+-term = { in-term }
+type = Keyword
+unused = Never shown
+
+all = { type } { plain } { number } { text } { flag } { untyped } { mixed }
+    .tip = { all } { structured.tip }
+nested = { all } { -term }
+in-select = { $x ->
+    [a] { plain }
+   *[b] b
+}
+# $icon (Element)
+banner = { $icon } { text }
+"#;
+    assert_gen("shown_messages", "shown_messages", ftl);
+}
+
+/// Only a translation shows `only-fr`, and only `en` shows `helper`, through a
+/// message that isn't generated because `fr` doesn't have it.
+#[test]
+fn messages_shown_in_any_locale_are_used() {
+    let options = || {
+        BuildOptions::default()
+            .with_prefix("")
+            .with_locales_folder("src/tests/test_shown_messages")
+            .with_output_file_path("target/test-shown-messages/l10n.rs")
+            .with_ftl_output(FtlOutputOptions::single_file(
+                "target/test-shown-messages/l10n.ftl",
+            ))
+    };
+    fs::create_dir_all("target/test-shown-messages").unwrap();
+    Builder::load(options()).unwrap().generate().unwrap();
+    let generated = fs::read_to_string("target/test-shown-messages/l10n.rs").unwrap();
+    let uses: Vec<&str> = generated
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("let _ = Self::"))
+        .collect();
+    assert_eq!(uses, ["helper;", "only_fr;"]);
+}

@@ -209,6 +209,8 @@ impl L10nLanguage {
         self.0.msg("language-name", None).unwrap()
     }
     pub fn msg_welcome<F0: AsRef<str>>(&self, name: F0) -> String {
+        // Shown as part of this message, so not unused.
+        let _ = Self::msg_greeting::<&str>;
         let mut _args = FluentArgs::new();
         _args.set("name", name.as_ref());
         self.0.msg("welcome", Some(_args)).unwrap()
@@ -226,12 +228,16 @@ impl L10nLanguage {
     }
     /// $count (Number) - Unread messages.
     pub fn msg_inbox<F0: Into<FluentNumber>, F1: AsRef<str>>(&self, count: F0, name: F1) -> String {
+        // Shown as part of this message, so not unused.
+        let _ = Self::msg_welcome::<&str>;
         let mut _args = FluentArgs::new();
         _args.set("count", count.into());
         _args.set("name", name.as_ref());
         self.0.msg("inbox", Some(_args)).unwrap()
     }
     pub fn msg_page_tooltip<F0: AsRef<str>>(&self, name: F0) -> String {
+        // Shown as part of this message, so not unused.
+        let _ = Self::msg_greeting_title::<&str>;
         let mut _args = FluentArgs::new();
         _args.set("name", name.as_ref());
         self.0.attr("page", "tooltip", Some(_args)).unwrap()
@@ -243,12 +249,16 @@ impl L10nLanguage {
         self.0.msg("state", Some(_args)).unwrap()
     }
     pub fn msg_status(&self, on: bool) -> String {
+        // Shown as part of this message, so not unused.
+        let _ = Self::msg_state;
         let mut _args = FluentArgs::new();
         _args.set("on", if on { "true" } else { "false" });
         self.0.msg("status", Some(_args)).unwrap()
     }
     /// $icon (Element) - An icon.
     pub fn msg_banner<F0: AsRef<str>>(&self, name: F0) -> Banner {
+        // Shown as part of this message, so not unused.
+        let _ = Self::msg_greeting::<&str>;
         let mut _args = FluentArgs::new();
         _args.set("name", name.as_ref());
         let _segments: [Segment; 3] = self

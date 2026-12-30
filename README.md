@@ -36,7 +36,8 @@ strs.msg_helo("Sam");    // ✗ misspelled key — caught at compile time
   typed function. Argument types come from comments, `NUMBER()` calls and plural
   selectors.
 - **Dead translations become warnings.** An unused message accessor raises a compiler
-  warning, so stale keys don't quietly accumulate.
+  warning, so stale keys don't quietly accumulate. A message that is only shown through
+  another one, as in `welcome = { greeting }`, counts as used.
 - **Cross-locale safety.** An accessor is generated only for a message present in *every*
   locale with a matching set of variables, and whose references (other messages, terms,
   functions) resolve everywhere — the rest are skipped with a warning naming the `.ftl`

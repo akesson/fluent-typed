@@ -10,11 +10,13 @@ mod message;
 #[allow(dead_code, unused_mut, unused_imports, clippy::derivable_impls)]
 mod template;
 
-use super::typed::{ElementKind, VarType};
+use super::infer::{Patterns, shown_messages};
+use super::typed::{ElementKind, Id, VarType};
 use super::{BuildOptions, LangBundle, Message};
 pub use ext::{StrExt, escape_ident};
 pub use generated_ftl::GeneratedFtl;
 pub use message::param_name;
+use std::collections::HashSet;
 
 /// The indentation the generator writes. `Builder` converts it to
 /// `BuildOptions::indentation` afterwards, in one pass over the output.
@@ -203,7 +205,23 @@ pub fn generate(
     replacements.push(("<<placeholder l10n bundle new>>", l10n_bundle_new));
 
     // ///////////////////////////
-    let impls = collect(messages.iter(), |msg| msg.implementations(&options.prefix));
+    let patterns: Vec<Patterns> = locales
+        .iter()
+        .map(|l| Patterns::new(&l.messages, &l.term_steps))
+        .collect();
+    let generated: HashSet<&Id> = messages.iter().map(|m| &m.id).collect();
+    let impls = collect(messages.iter(), |msg| {
+        let shown = shown_messages(msg, &patterns, &generated);
+        // In declaration order, so rewording a translation doesn't change the
+        // generated file.
+        let shown: Vec<&Message> = if shown.is_empty() {
+            Vec::new()
+        } else {
+            let messages = messages.iter().copied();
+            messages.filter(|m| shown.contains(&m.id)).collect()
+        };
+        msg.implementations(&options.prefix, &shown)
+    });
     replacements.push(("<<message implementations>>", impls));
 
     // ///////////////////////////

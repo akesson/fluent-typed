@@ -23,13 +23,18 @@ impl Message {
         }
     }
 
-    pub fn implementations(&self, prefix: &str) -> String {
+    /// The accessor. `shown` are the generated messages whose text is part of
+    /// this one's.
+    pub fn implementations(&self, prefix: &str, shown: &[&Message]) -> String {
+        let uses = uses(prefix, shown);
         if !self.elements.is_empty() {
-            return self.element_impl(prefix);
+            return self.element_impl(prefix, &uses);
         }
         let mut out = String::new();
 
-        let signature = self.signature(&self.variables, &self.accessor_name(prefix));
+        let mut signature = self.signature(&self.variables, &self.accessor_name(prefix));
+        signature.push_str(" {");
+        signature.push_str(&uses);
         if self.id.func_name() == "language_name" {
             out.push_str("    #[allow(unused)]\n");
         }
@@ -53,7 +58,7 @@ impl Message {
     ) -> String {
         if variables.is_empty() {
             format!(
-                r##"{signature} {{
+                r##"{signature}
         self.0.attr("{msg_id}", "{attr_id}", None).unwrap()
     }}"##,
             )
@@ -61,7 +66,7 @@ impl Message {
             let args = args_impl(variables);
 
             format!(
-                r##"{signature} {{
+                r##"{signature}
         let mut _args = FluentArgs::new();
 {args}
         self.0.attr("{msg_id}", "{attr_id}", Some(_args)).unwrap()
@@ -72,7 +77,7 @@ impl Message {
     fn func_impl(&self, variables: &[Variable], id: &str, signature: &str) -> String {
         if variables.is_empty() {
             format!(
-                r##"{signature} {{
+                r##"{signature}
         self.0.msg("{id}", None).unwrap()
     }}"##,
             )
@@ -80,7 +85,7 @@ impl Message {
             let args = args_impl(variables);
 
             format!(
-                r##"{signature} {{
+                r##"{signature}
         let mut _args = FluentArgs::new();
 {args}
         self.0.msg("{id}", Some(_args)).unwrap()
@@ -183,7 +188,7 @@ impl ::core::fmt::Display for {struct_name} {{
 
     /// The `impl L10nLanguage` accessor for a structured message: resolves the
     /// segments and builds the generated struct.
-    fn element_impl(&self, prefix: &str) -> String {
+    fn element_impl(&self, prefix: &str, uses: &str) -> String {
         let func_name = self.accessor_name(prefix);
         let struct_name = self.struct_name();
         let fields = self.element_fields();
@@ -236,7 +241,7 @@ impl ::core::fmt::Display for {struct_name} {{
             .join("\n");
 
         format!(
-            r##"{comment}{signature} {{
+            r##"{comment}{signature} {{{uses}
 {args_setup}        let _segments: [Segment; {seg_count}] = self
             .0
             .msg_segments("{msg_id}", &[{vars_arr}], &[{terms_arr}], {args_expr})
@@ -252,6 +257,36 @@ impl ::core::fmt::Display for {struct_name} {{
             msg_id = self.id.message,
         )
     }
+}
+
+/// Statements that use the accessors of the `shown` messages without running
+/// them. Their text is formatted by fluent-bundle, so without this the compiler
+/// takes a message that is only shown through another one for unused.
+fn uses(prefix: &str, shown: &[&Message]) -> String {
+    if shown.is_empty() {
+        return String::new();
+    }
+    let mut out = "\n        // Shown as part of this message, so not unused.".to_string();
+    for msg in shown {
+        // Any type will do, but the compiler can't choose one.
+        let types: Vec<&str> = msg
+            .variables
+            .iter()
+            .filter_map(|var| match var.typ {
+                VarType::Any | VarType::String => Some("&str"),
+                VarType::Number => Some("i32"),
+                VarType::Bool => None,
+            })
+            .collect();
+        let types = if types.is_empty() {
+            String::new()
+        } else {
+            format!("::<{}>", types.join(", "))
+        };
+        let name = msg.accessor_name(prefix);
+        out.push_str(&format!("\n        let _ = Self::{name}{types};"));
+    }
+    out
 }
 
 /// The name of `var` as a parameter of its generated accessor.
@@ -407,7 +442,7 @@ mod tests {
             id: "enabled".to_string(),
             typ: VarType::Bool,
         }])
-        .implementations("");
+        .implementations("", &[]);
 
         assert!(
             source.contains("pub fn feature_status(&self, enabled: bool) -> String"),
@@ -431,7 +466,7 @@ mod tests {
                 typ: VarType::String,
             },
         ])
-        .implementations("");
+        .implementations("", &[]);
 
         assert!(
             source

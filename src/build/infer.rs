@@ -14,8 +14,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::build::r#gen::param_name;
-use crate::build::typed::{Id, Message, RefKind, Step, VarType, Variable};
+use crate::build::typed::{Id, Message, Ref, RefKind, Step, VarType, Variable};
 use crate::contract::{RefGraph, Resolver, split_reference};
+use crate::ftl_refs::refs_and_selectors;
 
 /// Messages by `(message, attribute)`.
 pub(crate) type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
@@ -96,6 +97,47 @@ pub(crate) fn referenced_messages<'b>(msg: &'b Message, by_id: &ById<'b>) -> Vec
     let mut found = Vec::new();
     visit(msg, by_id, &mut HashSet::from([&msg.id]), &mut found);
     found
+}
+
+/// The ids of the `generated` messages whose text `msg` shows in any of
+/// `locales`: those it references, directly or through terms and messages that
+/// aren't generated. What a generated one references in turn is up to that one.
+pub(crate) fn shown_messages<'b>(
+    msg: &Message,
+    locales: &'b [Patterns<'b>],
+    generated: &HashSet<&Id>,
+) -> HashSet<&'b Id> {
+    let mut shown = HashSet::new();
+    for patterns in locales {
+        let Some(translation) = patterns.by_id.get(&msg.id.key()) else {
+            continue;
+        };
+        let mut seen: HashSet<Ref> = HashSet::new();
+        let mut todo = translation.pattern_refs.clone();
+        while let Some(reference) = todo.pop() {
+            if !seen.insert(reference.clone()) {
+                continue;
+            }
+            let key = split_reference(&reference.name);
+            match reference.kind {
+                RefKind::Message => match patterns.by_id.get(&key) {
+                    Some(m) if m.id == msg.id => {}
+                    Some(m) if generated.contains(&m.id) => {
+                        shown.insert(&m.id);
+                    }
+                    Some(m) => todo.extend(m.pattern_refs.iter().cloned()),
+                    None => {}
+                },
+                RefKind::Term | RefKind::TermAttribute => {
+                    if let Some(steps) = patterns.term_steps.get(&reference.name) {
+                        todo.extend(refs_and_selectors(steps).0);
+                    }
+                }
+                RefKind::Variable | RefKind::Function => {}
+            }
+        }
+    }
+    shown
 }
 
 /// Append to each message's variables the ones that only the messages it
