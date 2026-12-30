@@ -21,7 +21,7 @@ use crate::ftl_refs::refs_and_selectors;
 /// Messages by `(message, attribute)`.
 pub(crate) type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
 
-/// Index messages by id. The ids are unique: only first definitions are loaded.
+/// Index messages by id. The ids are unique: duplicates fail the build.
 pub(crate) fn index(messages: &[Message]) -> ById<'_> {
     messages.iter().map(|m| (m.id.key(), m)).collect()
 }

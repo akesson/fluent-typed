@@ -362,7 +362,7 @@ fn deeply_nested_files_are_rejected() {
             assert!(matches!(error, L10nError::ResourceParse(_)), "{error}");
             assert!(error.to_string().contains("starting at line 2"), "{error}");
         }
-        let error = crate::build::LangBundle::from_ftl(&ftl, "a.ftl", "en", true).unwrap_err();
+        let error = crate::build::LangBundle::from_ftl(&ftl, "a.ftl", "en").unwrap_err();
         assert!(error.to_string().contains("a.ftl:2: Braces"), "{error}");
     }
 }

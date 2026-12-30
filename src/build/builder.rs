@@ -43,15 +43,9 @@ impl Builder {
         lang: &str,
         ftl: &str,
     ) -> Result<Self, BuildError> {
-        let deny_duplicate_keys = options.deny_duplicate_keys;
         Ok(Self {
             options,
-            langbundles: vec![LangBundle::from_ftl(
-                ftl,
-                resource_name,
-                lang,
-                deny_duplicate_keys,
-            )?],
+            langbundles: vec![LangBundle::from_ftl(ftl, resource_name, lang)?],
         })
     }
 
@@ -251,7 +245,7 @@ fn from_locales_folder(options: &BuildOptions) -> Result<Vec<LangBundle>, BuildE
         };
         // Collect every locale's errors rather than stopping at the first,
         // so one rebuild surfaces them all.
-        match LangBundle::from_folder(&path, lang, options.deny_duplicate_keys) {
+        match LangBundle::from_folder(&path, lang) {
             Ok(bundle) => locales.push(bundle),
             Err(errs) => errors.extend(errs),
         }

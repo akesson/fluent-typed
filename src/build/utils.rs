@@ -1,6 +1,5 @@
 use std::fs;
 use std::io;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Write `content` to `path` only when it differs from the file's current
@@ -68,19 +67,6 @@ impl<'a> LineIndex<'a> {
             .filter(|&&b| b & 0xC0 != 0x80)
             .count();
         (line, col + 1)
-    }
-
-    /// The text without the lines in `ranges`, which are 1-based and in order.
-    pub fn text_without(&self, ranges: &[Range<usize>]) -> String {
-        let mut ranges = ranges.iter().peekable();
-        let lines = self.src.split_inclusive('\n').zip(1..);
-        lines
-            .filter(|(_, line)| {
-                while ranges.next_if(|range| range.end <= *line).is_some() {}
-                !ranges.peek().is_some_and(|range| range.contains(line))
-            })
-            .map(|(text, _)| text)
-            .collect()
     }
 
     /// The text of 1-based `line`, without its line ending.

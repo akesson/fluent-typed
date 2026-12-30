@@ -6,7 +6,7 @@ use crate::build::{Analyzed, Builder, LangBundle, lint};
 use crate::{BuildError, BuildOptions, FtlOutputOptions, LintLevel};
 
 fn bundle(ftl: &str, file: &str, lang: &str) -> LangBundle {
-    LangBundle::from_ftl(ftl, file, lang, true).expect("ftl should parse")
+    LangBundle::from_ftl(ftl, file, lang).expect("ftl should parse")
 }
 
 /// Run the linter over a single default-locale bundle.
@@ -430,7 +430,7 @@ fn missing_default_language_is_an_error() {
 
 #[test]
 fn a_parse_error_names_the_file_and_line() {
-    let err = LangBundle::from_ftl("ok = fine\nbroken { $x }\n", "bad.ftl", "en", true)
+    let err = LangBundle::from_ftl("ok = fine\nbroken { $x }\n", "bad.ftl", "en")
         .expect_err("malformed ftl must fail to parse");
     match &err {
         BuildError::FtlParse { path, errors } => {
@@ -453,7 +453,7 @@ fn a_parse_error_names_the_file_and_line() {
 #[test]
 fn a_parse_error_carries_a_human_readable_message() {
     // fluent-syntax's own `Display` message, not the terse `Debug` enum form.
-    let err = LangBundle::from_ftl("broken { $x }\n", "bad.ftl", "en", true)
+    let err = LangBundle::from_ftl("broken { $x }\n", "bad.ftl", "en")
         .expect_err("a message without `=` must fail to parse");
     match &err {
         BuildError::FtlParse { errors, .. } => {
@@ -476,7 +476,6 @@ fn a_parse_error_in_a_non_ascii_file_does_not_panic() {
         "grüße = Hallo schöne Welt café\nbroken { $x }\n",
         "bad.ftl",
         "en",
-        true,
     )
     .expect_err("malformed ftl must fail to parse");
     assert!(matches!(err, BuildError::FtlParse { .. }), "{err:?}");
@@ -556,31 +555,6 @@ fn strict_allows_an_element_variable_reused_in_an_attribute() {
     .expect("an (Element) variable reused in an attribute must pass strict mode");
 }
 
-#[test]
-fn a_duplicate_key_generates_the_accessor_only_once() {
-    let dir = "target/test-lint/dup-accessor";
-    std::fs::create_dir_all(dir).unwrap();
-    let out = format!("{dir}/l10n.rs");
-    let opts = BuildOptions::default()
-        .with_allow_duplicate_keys()
-        .without_format()
-        .with_output_file_path(&out)
-        .with_ftl_output(FtlOutputOptions::SingleFile {
-            output_ftl_file: format!("{dir}/t.ftl"),
-            compressor: None,
-        });
-    Builder::load_one(opts, "test", "en", "hello = One\nhello = Two\n")
-        .unwrap()
-        .generate()
-        .unwrap();
-    let generated = std::fs::read_to_string(&out).unwrap();
-    assert_eq!(
-        generated.matches("fn msg_hello").count(),
-        1,
-        "a duplicated key must still generate exactly one accessor",
-    );
-}
-
 /// Duplicates of a message, a term, and a message with other attributes, in one
 /// file and in another one.
 const DUPLICATES: [(&str, &str); 2] = [
@@ -595,47 +569,14 @@ const DUPLICATES: [(&str, &str); 2] = [
     ),
 ];
 
-fn load_duplicates(dir: &str, allow: bool) -> Result<LangBundle, BuildError> {
-    let folder = std::path::PathBuf::from(format!("target/test-lint/{dir}/en"));
+#[test]
+fn every_duplicate_definition_is_denied() {
+    let folder = std::path::PathBuf::from("target/test-lint/dup-denied/en");
     std::fs::create_dir_all(&folder).unwrap();
     for (file, ftl) in DUPLICATES {
         std::fs::write(folder.join(file), ftl).unwrap();
     }
-    LangBundle::from_folder(&folder, "en", !allow).map_err(BuildError::Multiple)
-}
-
-#[test]
-fn allowed_duplicates_load_with_the_first_definition() {
-    use crate::prelude::{FluentArgs, L10nBundle};
-
-    let loaded = load_duplicates("dup-allowed", true).unwrap();
-    let ids: Vec<String> = loaded.messages.iter().map(|m| m.id.to_string()).collect();
-    assert_eq!(
-        ids,
-        [
-            "message 'hello'",
-            "message 'hello' with attribute 'tip'",
-            "message 'bye'",
-            "message 'last'"
-        ]
-    );
-    let bundle = L10nBundle::new_without_isolation("en", loaded.ftl.as_str()).unwrap();
-    let mut args = FluentArgs::new();
-    args.set("x", "x");
-    assert_eq!(bundle.msg("hello", None).unwrap(), "One Term");
-    assert_eq!(bundle.attr("hello", "tip", None).unwrap(), "Tip");
-    assert_eq!(bundle.msg("bye", Some(args)).unwrap(), "Bye x");
-    assert_eq!(bundle.msg("last", None).unwrap(), "Last");
-    // Nothing else is dropped.
-    assert!(loaded.ftl.contains("# About bye\n# $x (String)\nbye"));
-    assert!(loaded.ftl.contains("### Section"));
-}
-
-#[test]
-fn duplicate_terms_and_attributes_are_denied_too() {
-    let BuildError::Multiple(errors) = load_duplicates("dup-denied", false).unwrap_err() else {
-        panic!("expected BuildError::Multiple");
-    };
+    let errors = LangBundle::from_folder(&folder, "en").unwrap_err();
     let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
     assert_eq!(errors.len(), 4, "{errors:?}");
     for (error, (at, what)) in errors.iter().zip([
@@ -652,53 +593,15 @@ fn duplicate_terms_and_attributes_are_denied_too() {
 }
 
 #[test]
-fn an_allowed_duplicate_is_left_out_whatever_follows() {
-    use crate::prelude::L10nBundle;
-
-    for next in [
-        "",
-        "\n",
-        "#",
-        "\n##",
-        "\n###",
-        "#\n",
-        "# \n",
-        "#\n#",
-        "# x\n",
-        "\n# x\n\n",
-        "#\nlast = x\n",
-        "#\n# x\nlast = x\n",
-        "-last = x\n",
-        "\n\nlast = x",
-        "##\n\nlast = x\n",
-        "# x\r\nlast = x\r\n",
-    ] {
-        let ftl = format!("hello = One\nhello = Two\n    more\n{next}");
-        let ftl = LangBundle::from_ftl(&ftl, "a.ftl", "en", false)
-            .unwrap()
-            .ftl;
-        assert_eq!(
-            ftl,
-            format!("hello = One\n{}", next.trim_start_matches('\n'))
-        );
-        let bundle = L10nBundle::new("en", ftl).unwrap();
-        assert_eq!(bundle.msg("hello", None).unwrap(), "One");
-    }
-}
-
-#[test]
 fn a_repeated_attribute_is_a_duplicate() {
     let ftl = "hello = One\n    .tip = A\n    .tip = B\n";
-    let error = LangBundle::from_ftl(ftl, "a.ftl", "en", true).unwrap_err();
+    let error = LangBundle::from_ftl(ftl, "a.ftl", "en").unwrap_err();
     assert!(
         error
             .to_string()
             .starts_with("a.ftl:3: message 'hello' is defined twice, first at line 2"),
         "{error}"
     );
-    let allowed = LangBundle::from_ftl(ftl, "a.ftl", "en", false).unwrap();
-    assert_eq!(allowed.messages.len(), 2);
-    assert_eq!(allowed.ftl, ftl);
 }
 
 #[test]
@@ -767,7 +670,6 @@ fn every_duplicate_key_is_reported() {
         "hello = One\nhello = Two\nbye = A\nbye = B\n",
         "dup.ftl",
         "en",
-        true,
     )
     .expect_err("duplicate keys must fail");
     match err {
@@ -886,13 +788,8 @@ fn unknown_functions_and_missing_terms_skip_the_message_in_any_locale() {
 #[test]
 fn a_parse_error_quotes_the_entry_where_the_mistake_starts() {
     // The unclosed `{` on line 2 is only noticed at line 3.
-    let err = LangBundle::from_ftl(
-        "ok = fine\nbroken = { $x\nnext = y\n",
-        "bad.ftl",
-        "en",
-        true,
-    )
-    .expect_err("malformed ftl must fail to parse");
+    let err = LangBundle::from_ftl("ok = fine\nbroken = { $x\nnext = y\n", "bad.ftl", "en")
+        .expect_err("malformed ftl must fail to parse");
     assert_eq!(
         err.to_string(),
         "bad.ftl:3:1: Expected a token starting with \
@@ -1272,7 +1169,7 @@ fn arguments_are_inferred_across_files() {
         "# $name (String)\ngreeting = Hi { $name }\n",
     )
     .unwrap();
-    let bundle = LangBundle::from_folder(std::path::Path::new(en), "en", true).unwrap();
+    let bundle = LangBundle::from_folder(std::path::Path::new(en), "en").unwrap();
     assert_eq!(arguments(&bundle, "welcome"), ["name: String"]);
 }
 
@@ -1293,16 +1190,6 @@ fn inferred_arguments_with_one_rust_name_drop_the_message_not_the_build() {
         build_at("infer-param-clash", LintLevel::Warn, &ftl)
             .expect("a clash between inferred arguments must not fail the build");
     }
-}
-
-#[test]
-fn an_unused_duplicate_does_not_drop_the_first_definition() {
-    let ftl = "both = Hi\n# $n (String)\na = { $n }\n# $n (Number)\nb = { $n }\n\
-               both = { a } { b }\n";
-    let langs = vec![LangBundle::from_ftl(ftl, "en.ftl", "en", false).unwrap()];
-    let analyzed = Analyzed::from(&langs, &langs[0]);
-    assert!(analyzed.common.contains(&Id::new_msg("both")));
-    assert!(analyzed.warnings.is_empty(), "{:?}", analyzed.warnings);
 }
 
 #[test]

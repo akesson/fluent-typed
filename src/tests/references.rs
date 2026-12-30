@@ -258,8 +258,8 @@ fn a_translation_gets_an_accessor_exactly_when_it_fits_the_inferred_type() {
         let en = format!("# $n ({typ:?})\na = {{ $n }}\nstatus = {{ a }}\n");
         let fr = generate(&mut rng, &TYPED, true);
         let langs = [
-            LangBundle::from_ftl(&en, "en.ftl", "en", true).unwrap(),
-            LangBundle::from_ftl(&fr, "fr.ftl", "fr", true).unwrap(),
+            LangBundle::from_ftl(&en, "en.ftl", "en").unwrap(),
+            LangBundle::from_ftl(&fr, "fr.ftl", "fr").unwrap(),
         ];
         let analyzed = Analyzed::from(&langs, &langs[0]);
         let generated = analyzed.common.contains(&Id::new_msg("status"));
@@ -286,7 +286,7 @@ fn an_accessor_of_the_default_locale_fits_its_inferred_type() {
         if is_too_large(&ftl) {
             continue;
         }
-        let langs = [LangBundle::from_ftl(&ftl, "en.ftl", "en", true).unwrap()];
+        let langs = [LangBundle::from_ftl(&ftl, "en.ftl", "en").unwrap()];
         let analyzed = Analyzed::from(&langs, &langs[0]);
         if analyzed.common.contains(&Id::new_msg("status")) {
             let messages = &langs[0].messages;
@@ -302,7 +302,7 @@ fn an_accessor_of_the_default_locale_fits_its_inferred_type() {
 fn analyze(sources: &[(&str, &str)]) -> (bool, Vec<String>) {
     let langs: Vec<LangBundle> = sources
         .iter()
-        .map(|(lang, ftl)| LangBundle::from_ftl(ftl, &format!("{lang}.ftl"), lang, true).unwrap())
+        .map(|(lang, ftl)| LangBundle::from_ftl(ftl, &format!("{lang}.ftl"), lang).unwrap())
         .collect();
     let analyzed = Analyzed::from(&langs, &langs[0]);
     let generated = analyzed.common.contains(&Id::new_msg("status"));
@@ -462,38 +462,6 @@ fn a_translation_may_leave_out_a_distinction() {
         ),
     ]);
     assert!(generated && warnings.is_empty(), "{warnings:?}");
-}
-
-#[test]
-fn only_the_first_of_duplicate_definitions_counts() {
-    let mut rng = Rng(5);
-    let mut counts = [0, 0];
-    for _ in 0..SAMPLES {
-        // Unused later definitions change nothing, whatever they are.
-        let head = "# $n (String)\na = { $n }\n";
-        let first = generate(&mut rng, &TYPED, false).replace("status = ", "status = { a } ");
-        let later = generate(&mut rng, &TYPED, true);
-        let status = |ftl: &str| {
-            let langs = [LangBundle::from_ftl(ftl, "en.ftl", "en", false).unwrap()];
-            let analyzed = Analyzed::from(&langs, &langs[0]);
-            let warned = analyzed
-                .warnings
-                .iter()
-                .filter(|w| w.contains("message 'status' is not generated"))
-                .count();
-            (analyzed.common.contains(&Id::new_msg("status")), warned)
-        };
-        // Entries that only `later` defines aren't referenced from `first`.
-        let alone = status(&format!("{head}{first}"));
-        assert_eq!(alone.1, usize::from(!alone.0), "{first}");
-        assert_eq!(
-            status(&format!("{head}{first}{later}")),
-            alone,
-            "{first}\n{later}"
-        );
-        counts[usize::from(alone.0)] += 1;
-    }
-    assert!(counts.iter().all(|n| *n > SAMPLES / 20), "{counts:?}");
 }
 
 #[test]
@@ -702,7 +670,7 @@ fn a_discarded_reference_does_not_decide_a_type() {
     ] {
         let ftl = format!("{ftl}status = {status}\n");
         assert!(render(&ftl, "n", "x".into()).is_ok());
-        let langs = [LangBundle::from_ftl(&ftl, "en.ftl", "en", true).unwrap()];
+        let langs = [LangBundle::from_ftl(&ftl, "en.ftl", "en").unwrap()];
         let analyzed = Analyzed::from(&langs, &langs[0]);
         assert!(
             analyzed.common.contains(&Id::new_msg("status")),

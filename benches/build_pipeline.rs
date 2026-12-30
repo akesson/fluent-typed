@@ -199,8 +199,7 @@ fn parse_all(sources: &[(String, String)]) -> Vec<LangBundle> {
     sources
         .iter()
         .map(|(lang, ftl)| {
-            LangBundle::from_ftl(ftl, "bench.ftl", lang, true)
-                .expect("synthetic FTL must parse cleanly")
+            LangBundle::from_ftl(ftl, "bench.ftl", lang).expect("synthetic FTL must parse cleanly")
         })
         .collect()
 }
