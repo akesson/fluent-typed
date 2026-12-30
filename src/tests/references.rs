@@ -310,6 +310,41 @@ fn analyze(sources: &[(&str, &str)]) -> (bool, Vec<String>) {
 }
 
 #[test]
+fn an_own_string_in_number_is_not_generated() {
+    let string = "# $n (String)\nstatus = { $n }\n";
+    let number = "status = { NUMBER($n) }\n";
+    assert_eq!(render(number, "n", "3".into()).unwrap(), "NUMBER()");
+    for fr in [
+        number,
+        "status = { $x ->\n    [a] x\n   *[b] { NUMBER($n, minimumFractionDigits: 2) }\n}\n",
+        "status = { NUMBER($n) ->\n    [one] x\n   *[other] y\n}\n",
+        "m = { NUMBER($n) }\nstatus = { m }\n",
+        "-n = N\n-t = { -n } { NUMBER($n) }\nstatus = { -t }\n",
+        "-t = { NUMBER($x) }\nm = { $n }\nstatus = { -t(x: m) }\n",
+    ] {
+        let en = format!("# $x (String)\n{string}").replace("{ $n }", "{ $n } { $x }");
+        let (generated, warnings) = analyze(&[("en", &en), ("fr", fr)]);
+        assert!(!generated, "{fr}");
+        assert!(warnings.iter().any(|w| w.contains("$n")), "{warnings:?}");
+    }
+    // In the default locale itself, against its own comment.
+    assert!(!analyze(&[("en", &format!("# $n (String)\n{number}"))]).0);
+
+    // Everything else is as before: a number, an argument without a type, and a
+    // string that selects by plural words.
+    let plural = "status = { $n ->\n    [one] x\n   *[other] y\n}\n";
+    for (en, fr) in [
+        ("# $n (Number)\nstatus = { $n }\n", number),
+        ("status = { $n }\n", number),
+        (string, plural),
+        (string, string),
+    ] {
+        let (generated, warnings) = analyze(&[("en", en), ("fr", fr)]);
+        assert!(generated, "{fr}: {warnings:?}");
+    }
+}
+
+#[test]
 fn a_translations_own_use_must_fit_the_inferred_type() {
     let en = "# $n (String)\na = { $n }\nstatus = { a }\n";
     let (generated, warnings) =

@@ -272,8 +272,9 @@ fn unresolved_references(
 /// the messages the default locale's message references; this covers every
 /// pattern that sees the arguments, in any locale.
 ///
-/// The message's own variables are left out, as in `infer_arguments`. Boolean
-/// arguments are checked by the [`Resolver`], which knows their type too.
+/// Of the message's own variables, only a text used in `NUMBER()` is reported,
+/// which shows `NUMBER()`. Boolean arguments are checked by the [`Resolver`],
+/// which knows their type too.
 fn argument_clashes(
     msg: &Message,
     uses: &[ArgumentUse],
@@ -289,12 +290,14 @@ fn argument_clashes(
         let Some(arg) = msg.variables.iter().find(|v| v.id == used.variable) else {
             continue;
         };
-        if msg.uses_variable(&arg.id) {
+        // `NUMBER()` never shows a text. Its other own uses are up to the message.
+        let is_own = msg.uses_variable(&arg.id);
+        if is_own && *how.usage != Usage::Number {
             continue;
         }
         // The default locale decides the types and gaps, if it has the message.
         let key = split_reference(&used.owner);
-        let source = default_by_id.get(&key);
+        let source = default_by_id.get(&key).filter(|_| !is_own);
         let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
         let is_word = |key: &str| {
             words.contains(&(arg.id.as_str(), key))

@@ -26,6 +26,8 @@
   `[on] … *[false] …`) always picked its default. The build now skips the accessor with a warning, and `new_external` /
   `validate_ftl` reject the file, as they already did for the accessor's own
   message.
+- A `(String)` argument used in `NUMBER()`, in any locale, was shown as the text
+  `NUMBER()`. The build now skips the accessor with a warning (#60).
 - In a term, a variable in one select variant was treated as following a nested
   term in another variant, so a working message could be skipped or rejected.
 - A message referenced from a term after a nested term (`-t = { -n } { m }`) sees
