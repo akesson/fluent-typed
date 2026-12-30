@@ -297,7 +297,7 @@ fn argument_clashes(
         }
         // The default locale decides the types and gaps, if it has the message.
         let key = split_reference(&used.owner);
-        let source = default_by_id.get(&key);
+        let source = default_by_id.get(&key).filter(|_| !is_own);
         let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
         let is_word = |key: &str| {
             words.contains(&(arg.id.as_str(), key))
@@ -311,8 +311,7 @@ fn argument_clashes(
             None => format!("term '{}'", used.owner),
         };
 
-        let clash = if !is_own
-            && let Some(source) = source
+        let clash = if let Some(source) = source
             && source.has_gap(&arg.id)
         {
             format!(
@@ -321,8 +320,7 @@ fn argument_clashes(
                 source.describe(),
                 msg.describe(),
             )
-        } else if !is_own
-            && let (Some(source), Some(needed)) = (source, needed)
+        } else if let (Some(source), Some(needed)) = (source, needed)
             && needed.typ != VarType::Any
             && needed.typ != arg.typ
         {
