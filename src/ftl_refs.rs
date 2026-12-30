@@ -64,11 +64,13 @@ pub enum Step {
         usage: Usage,
     },
     /// A term reference; the name is as for [`Ref`]. Its arguments are
-    /// resolved first.
+    /// resolved first: the positional ones, which are then discarded, and the
+    /// named ones, which can be messages and function calls too.
     Term {
         name: String,
         is_attribute: bool,
-        arguments: Vec<Step>,
+        positional: Vec<Step>,
+        named: Vec<Step>,
     },
     /// A message reference; the name is as for [`Ref`].
     Message(String),
@@ -156,8 +158,12 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
                 name: name.clone(),
                 kind,
             });
-            if let Step::Term { arguments, .. } = step {
-                visit(arguments, refs, selectors);
+            if let Step::Term {
+                positional, named, ..
+            } = step
+            {
+                visit(positional, refs, selectors);
+                visit(named, refs, selectors);
             }
         }
     }
@@ -216,14 +222,20 @@ fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut 
             attribute,
             arguments,
         } => {
-            let mut argument_steps = Vec::new();
+            let (mut positional, mut named) = (Vec::new(), Vec::new());
             if let Some(arguments) = arguments {
-                call_argument_steps(arguments, Usage::Text, &mut argument_steps);
+                for argument in &arguments.positional {
+                    inline_steps(argument, Usage::Text, &mut positional);
+                }
+                for argument in &arguments.named {
+                    inline_steps(&argument.value, Usage::Text, &mut named);
+                }
             }
             steps.push(Step::Term {
                 name: reference_name(id, attribute.as_ref()),
                 is_attribute: attribute.is_some(),
-                arguments: argument_steps,
+                positional,
+                named,
             });
         }
         ast::InlineExpression::FunctionReference { id, arguments } => {
@@ -233,7 +245,13 @@ fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut 
             } else {
                 Usage::Text
             };
-            call_argument_steps(arguments, usage, steps);
+            for argument in &arguments.positional {
+                inline_steps(argument, usage.clone(), steps);
+            }
+            // The named ones are options.
+            for argument in &arguments.named {
+                inline_steps(&argument.value, Usage::Text, steps);
+            }
         }
         ast::InlineExpression::MessageReference { id, attribute } => {
             steps.push(Step::Message(reference_name(id, attribute.as_ref())));
@@ -241,21 +259,6 @@ fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut 
         ast::InlineExpression::Placeable { expression } => expression_steps(expression, steps),
         ast::InlineExpression::StringLiteral { .. }
         | ast::InlineExpression::NumberLiteral { .. } => {}
-    }
-}
-
-/// `positional` is what the positional arguments are used for; the named ones
-/// are options.
-fn call_argument_steps(
-    arguments: &ast::CallArguments<&str>,
-    positional: Usage,
-    steps: &mut Vec<Step>,
-) {
-    for argument in &arguments.positional {
-        inline_steps(argument, positional.clone(), steps);
-    }
-    for named in &arguments.named {
-        inline_steps(&named.value, Usage::Text, steps);
     }
 }
 

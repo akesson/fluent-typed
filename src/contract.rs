@@ -725,11 +725,15 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 }
                 Step::Message(name) => self.message(name, owner, sees, walk),
                 Step::Term {
-                    name, arguments, ..
+                    name,
+                    positional,
+                    named,
+                    ..
                 } => {
                     let discarded = std::mem::replace(&mut walk.discarded, true);
-                    self.follow(arguments, owner, sees, walk);
+                    let sees = self.follow(positional, owner, sees, walk);
                     walk.discarded = discarded;
+                    self.follow(named, owner, sees, walk);
                     self.term(name, owner, walk);
                     // This is where fluent-bundle forgets a term's arguments.
                     Sees::Accessor

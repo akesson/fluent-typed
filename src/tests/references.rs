@@ -34,9 +34,10 @@ struct Pieces {
     calls: &'static [&'static str],
     /// Positional arguments terms are called with.
     positional: &'static [&'static str],
-    /// The variable of selects that have references in their variants. Which
-    /// variant is picked isn't known when checking, so with these a message can
-    /// be rejected for a variant that isn't used.
+    /// The variable of selects that have references in their variants, and of
+    /// named arguments that are messages. Which variant is picked and which
+    /// argument is used isn't known when checking, so with these a message can
+    /// be rejected for one that doesn't matter.
     nested_selects: Option<&'static str>,
 }
 
@@ -100,6 +101,14 @@ fn pattern(rng: &mut Rng, pieces: &Pieces, is_term: &[bool], first: usize, leave
                 let a = pattern(rng, pieces, is_term, first + 1, leaves);
                 let b = pattern(rng, pieces, is_term, first + 1, leaves);
                 return format!("{{ ${var} ->\n    [true] {a}\n   *[false] {b}\n}}");
+            }
+            // Whether the term uses a named argument isn't known either.
+            if let Some(var) = pieces.nested_selects
+                && let Some(term) = (first..is_term.len()).find(|i| is_term[*i])
+                && let Some(message) = (first..is_term.len()).rfind(|i| !is_term[*i])
+                && rng.below(4) == 0
+            {
+                return format!("{{ -t{term}({var}: m{message}) }}");
             }
             let i = first + rng.below(left);
             if !is_term[i] {
@@ -485,6 +494,19 @@ fn what_is_only_passed_to_a_term_by_position_is_ignored() {
         assert!(render(&unknown, "on", "true".into()).is_err());
         assert!(!bool_is_accepted(&unknown), "{unknown}");
     }
+}
+
+#[test]
+fn what_is_passed_to_a_term_by_name_is_used() {
+    // Unlike a positional argument, a named one can be shown by the term.
+    let ftl = "m = { $on }\n-t = Is { $x }\nstate = { -t(x: m) }\nstatus = { state }\n";
+    assert_eq!(render(ftl, "on", "true".into()).unwrap(), "Is true");
+    assert!(!bool_is_accepted(ftl));
+
+    let en = "# $n (String)\na = { $n }\nstatus = { a }\n";
+    let fr = "-t = { $x }\nstatus = { -t(x: NUMBER($n)) }\n";
+    assert_eq!(render(fr, "n", "Ada".into()).unwrap(), "");
+    assert!(!analyze(&[("en", en), ("fr", fr)]).0);
 }
 
 /// `status` referencing `length` messages, each through the one before it.
