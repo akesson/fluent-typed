@@ -272,8 +272,9 @@ fn unresolved_references(
 /// the messages the default locale's message references; this covers every
 /// pattern that sees the arguments, in any locale.
 ///
-/// The message's own variables are left out, as in `infer_arguments`. Boolean
-/// arguments are checked by the [`Resolver`], which knows their type too.
+/// Of the message's own variables, only a text used in `NUMBER()` is reported,
+/// which shows `NUMBER()`. Boolean arguments are checked by the [`Resolver`],
+/// which knows their type too.
 fn argument_clashes(
     msg: &Message,
     uses: &[ArgumentUse],
@@ -289,7 +290,9 @@ fn argument_clashes(
         let Some(arg) = msg.variables.iter().find(|v| v.id == used.variable) else {
             continue;
         };
-        if msg.uses_variable(&arg.id) {
+        // `NUMBER()` never shows a text. Its other own uses are up to the message.
+        let is_own = msg.uses_variable(&arg.id);
+        if is_own && *how.usage != Usage::Number {
             continue;
         }
         // The default locale decides the types and gaps, if it has the message.
@@ -308,7 +311,8 @@ fn argument_clashes(
             None => format!("term '{}'", used.owner),
         };
 
-        let clash = if let Some(source) = source
+        let clash = if !is_own
+            && let Some(source) = source
             && source.has_gap(&arg.id)
         {
             format!(
@@ -317,7 +321,8 @@ fn argument_clashes(
                 source.describe(),
                 msg.describe(),
             )
-        } else if let (Some(source), Some(needed)) = (source, needed)
+        } else if !is_own
+            && let (Some(source), Some(needed)) = (source, needed)
             && needed.typ != VarType::Any
             && needed.typ != arg.typ
         {
