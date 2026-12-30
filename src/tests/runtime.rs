@@ -346,3 +346,23 @@ fn langneg_skips_unacceptable_and_malformed_weights() {
     // The parameter name is case-insensitive.
     assert_eq!(negotiate("en;Q=0.1, fr;q=0.5", &["en", "fr"]), Some("fr"));
 }
+
+#[test]
+fn deeply_nested_files_are_rejected() {
+    let n = 50_000;
+    for ftl in [
+        format!("ok = x\na = {}$n{}\n", "{ ".repeat(n), " }".repeat(n)),
+        format!("ok = x\na = {{ {}", "NUMBER(".repeat(n)),
+        format!("ok = x\na = {}", "{ $n ->\n *[a] ".repeat(n)),
+    ] {
+        for error in [
+            L10nBundle::new("en", ftl.as_str()).unwrap_err(),
+            crate::validate_ftl(ftl.as_bytes(), &[]).unwrap_err(),
+        ] {
+            assert!(matches!(error, L10nError::ResourceParse(_)), "{error}");
+            assert!(error.to_string().contains("starting at line 2"), "{error}");
+        }
+        let error = crate::build::LangBundle::from_ftl(&ftl, "a.ftl", "en", true).unwrap_err();
+        assert!(error.to_string().contains("a.ftl:2: Braces"), "{error}");
+    }
+}

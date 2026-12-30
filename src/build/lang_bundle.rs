@@ -11,6 +11,7 @@ use crate::build::infer::infer_arguments;
 use crate::build::typed::Id;
 use crate::build::utils::ftl_files;
 use crate::ftl_refs::{Step, find_steps};
+use crate::nesting::{find_too_deep, too_deep_message};
 
 /// A single line of a standalone `#` comment — one that is *not* attached to a
 /// message. Used by the linter to flag type annotations detached from their
@@ -168,6 +169,12 @@ impl LangBundle {
 /// Parse an FTL string, turning any parse errors into a [`BuildError::FtlParse`]
 /// that names the file, line and column of each error.
 fn parse_ftl<'a>(ftl: &'a str, path: &Path) -> Result<Resource<&'a str>, BuildError> {
+    if let Some(line) = find_too_deep(ftl) {
+        return Err(BuildError::FtlParse {
+            path: path.to_path_buf(),
+            errors: vec![format!("{}:{line}: {}", path.display(), too_deep_message())],
+        });
+    }
     parser::parse(ftl).map_err(|(_, errors)| {
         let lines = LineIndex::new(ftl);
         BuildError::FtlParse {

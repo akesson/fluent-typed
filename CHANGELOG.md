@@ -44,6 +44,10 @@
   build now skips it with a warning, and `new_external` / `validate_ftl` reject the
   file (`ContractViolation::TooComplex`) (#62).
 
+- A few KB of nested `{` or `(` in an external file overflowed the stack and
+  aborted the app. `new_external`, `validate_ftl`, `L10nBundle::new` and the build
+  now reject files that nest more than 100 levels deep (#63).
+
 ## 0.10.1
 
 ### Upgrading from 0.10.0
