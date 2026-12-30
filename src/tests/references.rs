@@ -170,6 +170,7 @@ const BOOL_LEAVES: &[&str] = &[
     "{ $on }",
     "{ $on ->\n    [true] yes\n   *[false] no\n}",
     "{ $on ->\n    [true] yes\n   *[false] no\n}",
+    "{ $x ->\n    [true] yes\n   *[false] no\n}",
 ];
 const BOOL_CALLS: &[&str] = &["", "(x: 1)", "(on: \"own\")", "(on: 7, x: \"own\")"];
 
@@ -509,6 +510,42 @@ fn what_is_passed_to_a_term_by_name_is_used() {
     assert!(!analyze(&[("en", en), ("fr", fr)]).0);
 }
 
+#[test]
+fn an_argument_passed_on_to_a_term_is_judged_by_what_the_term_does_with_it() {
+    let ftl = |term: &str| {
+        format!(
+            "v = {{ $on }}\nw = {{ v }}\n-n = N\n-t = {term}\nstate = {{ -t(x: v) }} {{ -t(x: w) }}\n\
+             status = {{ state }}\n"
+        )
+    };
+    let select = "{ $x ->\n    [true] yes\n   *[false] no\n}";
+    assert_eq!(
+        render(&ftl(select), "on", "true".into()).unwrap(),
+        "yes yes"
+    );
+    let either = "{ $c ->\n    [a] { -n }\n   *[b] b\n}";
+    for (term, fits) in [
+        (select.to_string(), true),
+        ("unused".to_string(), true),
+        ("{ $x ->\n    [on] yes\n   *[off] no\n}".to_string(), false),
+        (format!("{select} {{ $x }}"), false),
+        // `$x` may still be the term's own after the select.
+        (format!("{either} {{ $x }}"), false),
+    ] {
+        assert_eq!(bool_is_accepted(&ftl(&term)), fits, "{term}");
+    }
+
+    let en = "# $n (String)\na = { $n }\nstatus = { a }\n";
+    let fr = |key: &str| {
+        format!(
+            "v = {{ $n }}\n-t = {{ $x ->\n    [{key}] y\n   *[other] n\n}}\n\
+             status = {{ -t(x: v) }}\n"
+        )
+    };
+    assert!(analyze(&[("en", en), ("fr", &fr("male"))]).0);
+    assert!(!analyze(&[("en", en), ("fr", &fr("1"))]).0);
+}
+
 /// `status` referencing `length` messages, each through the one before it.
 fn chain(length: usize) -> String {
     let links: String = (1..length)
@@ -524,6 +561,19 @@ fn a_chain_of_references_is_accepted_as_deep_as_fluent_formats_it() {
         let formats = render(&ftl, "on", "true".into()).is_ok();
         assert_eq!(formats, length <= 100, "{length}");
         assert_eq!(bool_is_accepted(&ftl), formats, "{length}");
+    }
+    // Also when the deep part was reached by a shorter route before.
+    let two = |status: &str| {
+        let (a, b) = (chain(60), chain(60).replace("m", "q"));
+        let a = a.replace("status = { m0 }\n", "");
+        let b = b
+            .replace("status = { q0 }\n", "")
+            .replace("q59 = x", "q59 = { m0 }");
+        format!("{a}{b}status = {status}\n")
+    };
+    for status in ["{ m0 } { q0 }", "{ q0 } { m0 }"] {
+        assert!(render(&two(status), "on", "true".into()).is_err());
+        assert!(!bool_is_accepted(&two(status)), "{status}");
     }
     // Rejected, rather than overflowing the stack.
     assert!(!bool_is_accepted(&chain(50_000)));

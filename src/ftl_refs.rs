@@ -70,7 +70,7 @@ pub enum Step {
         name: String,
         is_attribute: bool,
         positional: Vec<Step>,
-        named: Vec<Step>,
+        named: Vec<(String, Vec<Step>)>,
     },
     /// A message reference; the name is as for [`Ref`].
     Message(String),
@@ -84,7 +84,7 @@ pub enum Step {
 }
 
 /// What a pattern uses a variable for.
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum Usage {
     /// Shown as it is.
     Text,
@@ -163,7 +163,9 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
             } = step
             {
                 visit(positional, refs, selectors);
-                visit(named, refs, selectors);
+                for (_, argument) in named {
+                    visit(argument, refs, selectors);
+                }
             }
         }
     }
@@ -228,7 +230,9 @@ fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut 
                     inline_steps(argument, Usage::Text, &mut positional);
                 }
                 for argument in &arguments.named {
-                    inline_steps(&argument.value, Usage::Text, &mut named);
+                    let mut steps = Vec::new();
+                    inline_steps(&argument.value, Usage::Text, &mut steps);
+                    named.push((argument.name.name.to_owned(), steps));
                 }
             }
             steps.push(Step::Term {

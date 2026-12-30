@@ -623,22 +623,36 @@ enum Sees {
     /// Those of the term being resolved. A variable missing from them renders
     /// as `{$x}`, without an error.
     Term,
-    /// The accessor's, or possibly the accessor's, if that depends on which
-    /// variant of a select is resolved.
     Accessor,
+    /// It depends on which variant of an earlier select is resolved.
+    Either,
 }
 
 /// The state while following one accessor's pattern.
 struct Walk {
     /// The patterns being resolved, for cycle detection.
     stack: Vec<String>,
+    /// The most patterns that were being resolved at once.
+    deepest: usize,
     /// The patterns already followed, by what they saw to begin with and
-    /// whether they were discarded, and what was seen after them.
-    followed: FxHashMap<(String, Sees, bool), Sees>,
+    /// whether they were discarded.
+    followed: FxHashMap<(String, Sees, bool), Followed>,
     /// Whether what is being resolved is discarded (see [`ArgumentUse::usage`]).
     discarded: bool,
     /// Every use of the accessor's arguments.
     uses: Vec<ArgumentUse>,
+    /// How the term being resolved uses its own arguments.
+    term_uses: FxHashSet<(String, Usage)>,
+}
+
+/// What following a pattern found out.
+struct Followed {
+    /// Whose arguments are seen afterwards.
+    sees: Sees,
+    /// How many patterns deep its references go.
+    depth: usize,
+    /// Its part of [`Walk::term_uses`].
+    term_uses: FxHashSet<(String, Usage)>,
 }
 
 impl<'g, G: RefGraph> Resolver<'g, G> {
@@ -671,9 +685,11 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         let accessor = render_reference(message, attribute);
         let mut walk = Walk {
             stack: vec![accessor.clone()],
+            deepest: 1,
             followed: FxHashMap::default(),
             discarded: false,
             uses: Vec::new(),
+            term_uses: FxHashSet::default(),
         };
         self.follow(steps, &accessor, Sees::Accessor, &mut walk);
         for used in walk.uses.iter().filter(|u| u.owner != accessor) {
@@ -705,13 +721,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         for step in steps {
             sees = match step {
                 Step::Variable { name, usage } => {
-                    if sees == Sees::Accessor {
-                        walk.uses.push(ArgumentUse {
-                            owner: owner.to_string(),
-                            variable: name.clone(),
-                            usage: (!walk.discarded).then(|| usage.clone()),
-                        });
-                    }
+                    variable(name, usage, owner, sees, walk);
                     sees
                 }
                 Step::Function(name) => {
@@ -733,32 +743,37 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     let discarded = std::mem::replace(&mut walk.discarded, true);
                     let sees = self.follow(positional, owner, sees, walk);
                     walk.discarded = discarded;
-                    self.follow(named, owner, sees, walk);
-                    self.term(name, owner, walk);
+                    let uses = self.term(name, owner, walk);
+                    self.named_arguments(named, &uses, owner, sees, walk);
                     // This is where fluent-bundle forgets a term's arguments.
                     Sees::Accessor
                 }
                 Step::Select { selector, variants } => {
                     let before = self.follow(selector, owner, sees, walk);
-                    let mut after = before;
-                    for variant in variants {
-                        // Only one variant is resolved, so a term in one
-                        // doesn't affect the others.
-                        if self.follow(variant, owner, before, walk) == Sees::Accessor {
-                            after = Sees::Accessor;
-                        }
-                    }
-                    after
+                    // Only one variant is resolved, so a term in one doesn't
+                    // affect the others.
+                    variants
+                        .iter()
+                        .map(|variant| self.follow(variant, owner, before, walk))
+                        .reduce(|a, b| if a == b { a } else { Sees::Either })
+                        .unwrap_or(before)
                 }
             };
         }
         sees
     }
 
-    fn term(&mut self, reference: &str, owner: &str, walk: &mut Walk) {
+    /// Follow a term. Returns how it uses its own arguments.
+    fn term(
+        &mut self,
+        reference: &str,
+        owner: &str,
+        walk: &mut Walk,
+    ) -> FxHashSet<(String, Usage)> {
         let (name, attribute) = split_reference(reference);
         let graph = self.graph;
         let key = format!("-{reference}");
+        let outer = std::mem::take(&mut walk.term_uses);
         match graph.term_steps(name, attribute) {
             Some(steps) => {
                 self.enter(key, &steps, Sees::Term, walk);
@@ -774,6 +789,62 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 referenced_from: owner.to_string(),
             }),
         }
+        std::mem::replace(&mut walk.term_uses, outer)
+    }
+
+    /// Follow the named arguments of a term, which does `uses` with them.
+    fn named_arguments(
+        &mut self,
+        named: &[(String, Vec<Step>)],
+        uses: &FxHashSet<(String, Usage)>,
+        owner: &str,
+        mut sees: Sees,
+        walk: &mut Walk,
+    ) {
+        for (parameter, steps) in named {
+            let mut usages = uses.iter().filter(|(p, _)| p == parameter).peekable();
+            if usages.peek().is_some()
+                && let Some((message, name)) = self.passed_on(steps)
+            {
+                // The term gets the variable's value, so what the term does
+                // with it is what counts.
+                for (_, usage) in usages {
+                    variable(&name, usage, &message, sees, walk);
+                }
+                continue;
+            }
+            let discarded = walk.discarded;
+            walk.discarded |= usages.peek().is_none();
+            sees = self.follow(steps, owner, sees, walk);
+            walk.discarded = discarded;
+        }
+    }
+
+    /// If `steps` are a message that only shows a variable, as `m = { $x }`,
+    /// directly or through others: that message and the variable. A variable
+    /// can't be a named argument itself, so this is the way to pass one on.
+    fn passed_on(&self, steps: &[Step]) -> Option<(String, String)> {
+        let [Step::Message(reference)] = steps else {
+            return None;
+        };
+        let mut reference = reference.clone();
+        for _ in 0..MAX_REFERENCE_DEPTH {
+            let (id, attribute) = split_reference(&reference);
+            let next = match self.graph.message_steps(id, attribute)?.as_ref() {
+                [
+                    Step::Variable {
+                        name,
+                        usage: Usage::Text,
+                    },
+                ] => {
+                    return Some((reference.clone(), name.clone()));
+                }
+                [Step::Message(next)] => next.clone(),
+                _ => return None,
+            };
+            reference = next;
+        }
+        None
     }
 
     /// A referenced message sees what the pattern that references it sees.
@@ -797,8 +868,9 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         sees
     }
 
-    /// Follow the pattern `key`, unless that was done before or would close a
-    /// reference cycle, which is reported. Returns what is seen afterwards.
+    /// Follow the pattern `key`, unless that was done before, would close a
+    /// reference cycle or goes too deep; the last two are reported. Returns
+    /// what is seen afterwards.
     fn enter(&mut self, key: String, steps: &[Step], sees: Sees, walk: &mut Walk) -> Sees {
         if let Some(start) = walk.stack.iter().position(|k| *k == key) {
             let mut cycle = walk.stack[start..].to_vec();
@@ -806,21 +878,48 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             self.report(ContractViolation::CyclicReference { cycle });
             return sees;
         }
+        let level = walk.stack.len();
         let state = (key, sees, walk.discarded);
-        if let Some(after) = walk.followed.get(&state) {
-            return *after;
-        }
-        if walk.stack.len() > MAX_REFERENCE_DEPTH {
+        let known_depth = walk.followed.get(&state).map_or(0, |f| f.depth);
+        if level + known_depth > MAX_REFERENCE_DEPTH {
             self.report(ContractViolation::ReferencesTooDeep {
                 message: walk.stack[0].clone(),
             });
             return sees;
         }
-        walk.stack.push(state.0.clone());
-        let after = self.follow(steps, &state.0, sees, walk);
-        walk.stack.pop();
-        walk.followed.insert(state, after);
-        after
+        if !walk.followed.contains_key(&state) {
+            let outer_deepest = std::mem::replace(&mut walk.deepest, level);
+            let outer_uses = std::mem::take(&mut walk.term_uses);
+            walk.stack.push(state.0.clone());
+            let sees = self.follow(steps, &state.0, sees, walk);
+            walk.stack.pop();
+            let found = Followed {
+                sees,
+                depth: walk.deepest - level,
+                term_uses: std::mem::replace(&mut walk.term_uses, outer_uses),
+            };
+            walk.deepest = outer_deepest;
+            walk.followed.insert(state.clone(), found);
+        }
+        let found = &walk.followed[&state];
+        walk.deepest = walk.deepest.max(level + found.depth);
+        walk.term_uses.extend(found.term_uses.iter().cloned());
+        found.sees
+    }
+}
+
+/// Record that `owner` uses the variable `name`, where it `sees` those
+/// arguments.
+fn variable(name: &str, usage: &Usage, owner: &str, sees: Sees, walk: &mut Walk) {
+    if sees != Sees::Term {
+        walk.uses.push(ArgumentUse {
+            owner: owner.to_string(),
+            variable: name.to_string(),
+            usage: (!walk.discarded).then(|| usage.clone()),
+        });
+    }
+    if sees != Sees::Accessor && !walk.discarded {
+        walk.term_uses.insert((name.to_string(), usage.clone()));
     }
 }
 
@@ -1300,6 +1399,71 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
             "-inner = hi\n-outer = { -inner } { $name }\n",
         );
         validate_ftl(passed.as_bytes(), CONTRACTS).unwrap();
+    }
+
+    #[test]
+    fn a_term_variable_after_a_message_reaching_a_term_is_rejected() {
+        // Direct message -> term hop inside a term.
+        let direct = with_hello(
+            "{ $name } { -t(x: 1) }",
+            "-n = N
+m = { -n }
+-t = { m } { $x }
+",
+        );
+        assert_eq!(
+            violations(&direct),
+            [ContractViolation::TermVariableAfterNestedTerm {
+                term: "-t".into(),
+                variable: "x".into(),
+                message: "hello".into(),
+            }]
+        );
+
+        // Transitive message -> message -> term hop inside a term.
+        let transitive = with_hello(
+            "{ $name } { -t(x: 1) }",
+            "-n = N
+m2 = { -n }
+m1 = { m2 }
+-t = { m1 } { $x }
+",
+        );
+        assert_eq!(
+            violations(&transitive),
+            [ContractViolation::TermVariableAfterNestedTerm {
+                term: "-t".into(),
+                variable: "x".into(),
+                message: "hello".into(),
+            }]
+        );
+
+        // Re-using an already-visited message that reaches a term in a second term.
+        let reused = with_hello(
+            "{ $name } { -t1 } { -t2(x: 1) }",
+            "-n = N
+m = { -n }
+-t1 = { m }
+-t2 = { m } { $x }
+",
+        );
+        assert_eq!(
+            violations(&reused),
+            [ContractViolation::TermVariableAfterNestedTerm {
+                term: "-t2".into(),
+                variable: "x".into(),
+                message: "hello".into(),
+            }]
+        );
+
+        // A message that does NOT reach any term does not clobber the term's local args.
+        let plain = with_hello(
+            "{ $name } { -t(x: 1) }",
+            "m = plain
+-t = { m } { $x }
+",
+        );
+        validate_ftl(plain.as_bytes(), CONTRACTS).unwrap();
     }
 
     #[test]
