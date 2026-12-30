@@ -30,6 +30,8 @@
   `[on] … *[false] …`) always picked its default. The build now skips the accessor with a warning, and `new_external` /
   `validate_ftl` reject the file, as they already did for the accessor's own
   message.
+- A `(String)` argument used in `NUMBER()`, in any locale, was shown as the text
+  `NUMBER()`. The build now skips the accessor with a warning (#60).
 - In a term, a variable in one select variant was treated as following a nested
   term in another variant, so a working message could be skipped or rejected.
 - A message referenced from a term after a nested term (`-t = { -n } { m }`) sees
@@ -39,8 +41,16 @@
   `m = { -n }`, `-t = { m } { $x }` (#57). The build now skips the accessor with a
   warning, and `new_external` / `validate_ftl` reject the file.
 - A file with a chain of thousands of references made `validate_ftl` overflow the
-  stack and abort. References deeper than 100 levels, which never format, are now
-  rejected (`ContractViolation::ReferencesTooComplex`).
+  stack and abort. It is now rejected.
+- A message with more than 100 placeables (`{ … }`), counting those of the
+  messages and terms it references, never formats, so its accessor panicked. Of
+  each select, the variant with the most counts. The
+  build now skips it with a warning, and `new_external` / `validate_ftl` reject the
+  file (`ContractViolation::TooComplex`) (#62).
+
+- A few KB of nested `{` or `(` in an external file overflowed the stack and
+  aborted the app. `new_external`, `validate_ftl`, `L10nBundle::new` and the build
+  now reject files that nest more than 100 levels deep (#63).
 
 ## 0.10.1
 
