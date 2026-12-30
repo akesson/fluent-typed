@@ -73,6 +73,8 @@ fn depth(pattern: &[u8], limit: usize) -> usize {
             match byte {
                 b'{' => open.push(false),
                 b'}' if open.pop().is_none() => return deepest,
+                // The parser skips newlines around a variant's key.
+                b'[' if !open.is_empty() => i += key_len(&pattern[i..]),
                 // Text on a further line is indented, so this is the next entry.
                 b'\n' if next.is_some_and(|b| b.is_ascii_alphabetic() || b"-#".contains(b)) => {
                     return deepest;
@@ -104,6 +106,14 @@ fn depth(pattern: &[u8], limit: usize) -> usize {
         }
     }
     deepest
+}
+
+/// The length of what can be a variant's key after its `[`, or 0 if it isn't
+/// closed.
+fn key_len(key: &[u8]) -> usize {
+    let is_key = |b: &u8| b.is_ascii_alphanumeric() || b"-_. \r\n".contains(b);
+    let len = key.iter().position(|b| !is_key(b)).unwrap_or(0);
+    if key.get(len) == Some(&b']') { len } else { 0 }
 }
 
 /// The length of a string literal after its opening quote, with the closing
@@ -169,6 +179,23 @@ mod tests {
         .concat();
         assert!(parser::parse(ftl.as_str()).is_ok());
         assert!(!is_rejected(&ftl));
+    }
+
+    /// The parser skips newlines around a variant's key.
+    #[test]
+    fn a_variant_key_can_be_on_its_own_line() {
+        for key in ["\na", "\n\r\n a\n", "\n-1.5", "\n1\n"] {
+            let nest = |n: usize| {
+                format!(
+                    "a = {{ $x ->\n *[{key}] {}1{}\n}}\n",
+                    "{".repeat(n),
+                    "}".repeat(n)
+                )
+            };
+            assert!(parser::parse(nest(99).as_str()).is_ok(), "{key:?}");
+            assert!(!is_rejected(&nest(99)), "{key:?}");
+            assert!(is_rejected(&nest(100)), "{key:?}");
+        }
     }
 
     /// The parser recovers from an error at the next entry, so nothing before
@@ -272,6 +299,13 @@ mod tests {
             " } }",
             "{ $x }",
             "{ $x ->\n   *[a] ",
+            "{ $x ->\n *[\na] ",
+            "[\n-1.5\n] ",
+            "[",
+            "]",
+            "*",
+            "-",
+            "->",
             "1",
             ", ",
             "\r\n",
@@ -283,7 +317,7 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
-        let (mut valid, mut nested) = (0, 0);
+        let (mut valid, mut nested, mut entered) = (0, 0, 0);
         for _ in 0..40_000 {
             let mut ftl = "a = ".to_string();
             for _ in 0..random(14) {
@@ -311,7 +345,20 @@ mod tests {
                 valid += 1;
                 nested += usize::from(reached > 1);
             }
+
+            // What the parser gives up on isn't in its result, but the position of
+            // the error shows whether it went into these braces.
+            let deep = format!("{ftl}{}1 ", "{".repeat(MAX_NESTING + 1));
+            let errors =
+                parser::parse(format!("{deep}2 \n").as_str()).map_or_else(|e| e.1, |_| vec![]);
+            if errors.iter().any(|e| e.pos.start == deep.len()) {
+                assert!(is_rejected(&deep), "{ftl:?}");
+                entered += 1;
+            }
         }
-        assert!(valid > 1000 && nested > 50, "{valid} {nested}");
+        assert!(
+            valid > 1000 && nested > 50 && entered > 10_000,
+            "{valid} {nested} {entered}"
+        );
     }
 }
