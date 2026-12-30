@@ -13,7 +13,7 @@ the *message contract* compiled into the generated file before loading them:
 - no message uses a variable its accessor doesn't pass;
 - structured messages keep their `(Element)` markers;
 - every message and term it references exists, directly or through other
-  references, without reference cycles and at most 100 levels deep;
+  references, without reference cycles;
 - every function it calls is `NUMBER()`, the only one the runtime registers.
 
 These are the checks each locale gets at build time, using the same code. At build

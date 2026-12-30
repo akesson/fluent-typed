@@ -27,11 +27,15 @@ use crate::ftl_refs::{
 /// other function fails to format.
 const KNOWN_FUNCTIONS: &[&str] = &["NUMBER"];
 
-/// How many patterns deep references can go below the accessor's own.
-/// Nested selects count too: fluent-bundle gives up after 100 placeables, and
-/// each level takes one, so nothing deeper formats. Together with the same limit
-/// for nested call arguments, it keeps the [`Resolver`]'s recursion bounded.
-const MAX_REFERENCE_DEPTH: usize = 100;
+/// How many placeables (`{ … }`) an accessor's text can have, counting those of
+/// the messages and terms it references. fluent-bundle gives up after that.
+const MAX_PLACEABLES: usize = 100;
+
+/// How many patterns deep references can go below the accessor's own. Nested
+/// selects count too: each level takes a placeable, so nothing deeper formats.
+/// Together with the same limit for nested call arguments, it keeps the
+/// [`Resolver`]'s recursion bounded.
+const MAX_REFERENCE_DEPTH: usize = MAX_PLACEABLES;
 
 /// How many findings the [`Resolver`] handles, plus how many more for each
 /// accessor. What an accessor can format has a few hundred at most, but a small
@@ -201,10 +205,11 @@ pub enum ContractViolation {
         /// `["a", "b", "a"]`. Terms are rendered as `-term`.
         cycle: Vec<String>,
     },
-    /// The message references others through more than 100 levels, or in so
-    /// many combinations that they can't be checked. fluent-bundle refuses to
-    /// format either.
-    ReferencesTooComplex {
+    /// The message can have more than 100 placeables, counting those of the
+    /// messages and terms it references, or references others in so many
+    /// combinations that they can't be checked. fluent-bundle refuses to format
+    /// either.
+    TooComplex {
         /// The accessor's message, rendered as `message` or
         /// `message.attribute`.
         message: String,
@@ -328,10 +333,10 @@ impl fmt::Display for ContractViolation {
             Self::CyclicReference { cycle } => {
                 write!(f, "references form a cycle: {}", cycle.join(" -> "))
             }
-            Self::ReferencesTooComplex { message } => write!(
+            Self::TooComplex { message } => write!(
                 f,
-                "the references of '{message}' are too complex to format: more than \
-                 {MAX_REFERENCE_DEPTH} levels deep, or too many combinations",
+                "'{message}' is too complex to format: it can have at most {MAX_PLACEABLES} \
+                 placeables, counting those of the messages and terms it references",
             ),
             Self::UnknownVariableInReference {
                 message,
@@ -374,7 +379,8 @@ fn write_owner(f: &mut fmt::Formatter<'_>, owner: &str, attribute: Option<&str>)
 /// - structured messages keep the exact `(Element)` marker sequence;
 /// - every message and term referenced from a validated pattern
 ///   (transitively) is defined, with no reference cycles;
-/// - those references go at most 100 levels deep, all that fluent-bundle formats;
+/// - no accessor's text can have more than 100 placeables, all that fluent-bundle
+///   formats;
 /// - every function called is `NUMBER()`, the only one the runtime registers;
 /// - a referenced message uses only variables the accessor passes (it sees the
 ///   caller's arguments), and Boolean ones only as selectors that pick different
@@ -495,13 +501,15 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
         }
 
         // Nothing to resolve: the common case, kept cheap.
-        if refs.iter().any(|r| r.kind != RefKind::Variable) {
+        let refers = refs.iter().any(|r| r.kind != RefKind::Variable);
+        if refers || Step::count(&steps) > MAX_PLACEABLES {
             resolver.check(
                 contract.message,
                 contract.attribute,
                 &steps,
                 contract.vars,
                 contract.bool_vars,
+                &elements,
             );
         }
     }
@@ -671,6 +679,9 @@ struct Findings {
     sees: Sees,
     /// How many levels deep the references and nested selects go.
     depth: usize,
+    /// How many placeables fluent-bundle counts at most, whichever variants it
+    /// picks.
+    placeables: usize,
 }
 
 impl Findings {
@@ -680,6 +691,7 @@ impl Findings {
             shown: BTreeSet::new(),
             sees,
             depth: 0,
+            placeables: 0,
         }
     }
 
@@ -811,7 +823,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     /// `steps` and whose accessor passes the variables in `allowed`, its
     /// arguments. `(Element)` variables are not arguments: they're never
     /// passed, so a referenced message can't use them. `bool_vars` are the
-    /// arguments that are `(Bool)`.
+    /// arguments that are `(Bool)`, `elements` the `(Element)` markers.
     ///
     /// The pattern's own variables are not checked here; that's [`check_refs`].
     ///
@@ -823,9 +835,13 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         steps: &[Step],
         allowed: &[&str],
         bool_vars: &[&str],
+        elements: &[(&str, RefKind)],
     ) -> Vec<ArgumentUse> {
         let accessor = render_reference(message, attribute);
         let uses = self.uses(message, attribute, steps);
+        if self.placeables(&accessor, steps, elements) > MAX_PLACEABLES {
+            self.too_complex();
+        }
         for used in uses.iter().filter(|u| u.owner != accessor) {
             if !allowed.contains(&used.variable.as_str()) {
                 self.report(not_passed(used, &accessor));
@@ -870,6 +886,27 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             .collect()
     }
 
+    /// How many placeables fluent-bundle counts at most in one go: a structured
+    /// message is formatted in parts, split at its `(Element)` markers.
+    fn placeables(
+        &mut self,
+        accessor: &str,
+        steps: &[Step],
+        elements: &[(&str, RefKind)],
+    ) -> usize {
+        let is_marker = |step: &Step| match step {
+            Step::Variable { name, .. } => elements.contains(&(name.as_str(), RefKind::Variable)),
+            Step::Term { name, .. } => elements.contains(&(name.as_str(), RefKind::Term)),
+            _ => false,
+        };
+        let owner = accessor.into();
+        steps
+            .chunk_by(|a, b| !is_marker(a) && !is_marker(b))
+            .map(|part| self.pattern(part, &owner, Sees::Accessor).placeables)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn into_violations(self) -> Vec<ContractViolation> {
         self.violations
     }
@@ -893,7 +930,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     }
 
     fn too_complex(&mut self) {
-        self.report(ContractViolation::ReferencesTooComplex {
+        self.report(ContractViolation::TooComplex {
             message: self.stack[0].clone(),
         });
     }
@@ -910,13 +947,24 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         found
     }
 
-    /// Follow the `steps` of `owner`'s pattern like fluent-bundle does, where
-    /// it `sees` those arguments at first.
+    /// [`Self::follow`] the steps of a whole pattern, or of a part that is
+    /// formatted on its own.
+    fn pattern(&mut self, steps: &[Step], owner: &Rc<str>, sees: Sees) -> Findings {
+        let mut found = self.follow(steps, owner, sees);
+        // What's nested in a placeable or passed as an argument doesn't count.
+        let own = steps.iter().filter(|step| **step != Step::Text).count();
+        found.placeables = found.placeables.saturating_add(own);
+        found
+    }
+
+    /// Follow `steps` in `owner`'s pattern like fluent-bundle does, where it
+    /// `sees` those arguments at first.
     fn follow(&mut self, steps: &[Step], owner: &Rc<str>, sees: Sees) -> Findings {
         let mut found = Findings::new(sees);
         for step in steps {
             let part = self.step(step, owner, found.sees);
             found.sees = part.sees;
+            found.placeables = found.placeables.saturating_add(part.placeables);
             if self.spend(part.len()) {
                 found.add(&part, steps.len() == 1);
             }
@@ -927,7 +975,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     fn step(&mut self, step: &Step, owner: &Rc<str>, sees: Sees) -> Findings {
         let mut found = Findings::new(sees);
         match step {
-            Step::Text => {}
+            Step::Text | Step::Literal => {}
             Step::Variable { name, usage } => {
                 for of_term in [true, false] {
                     if sees == if of_term { Sees::Accessor } else { Sees::Term } {
@@ -953,6 +1001,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     found.add(&message, true);
                 }
                 found.sees = message.sees;
+                found.placeables = message.placeables;
             }
             Step::Function {
                 name,
@@ -968,6 +1017,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 for (i, argument) in positional.iter().enumerate() {
                     let argument = self.argument(std::slice::from_ref(argument), owner, found.sees);
                     found.sees = argument.sees;
+                    found.placeables = found.placeables.saturating_add(argument.placeables);
                     // `NUMBER()` only uses its first argument.
                     match (name.as_str(), i) {
                         ("NUMBER", 0) => {
@@ -979,6 +1029,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 }
                 let named = self.argument(named, owner, found.sees);
                 found.sees = named.sees;
+                found.placeables = found.placeables.saturating_add(named.placeables);
                 found.add(&named, false);
             }
             Step::Term {
@@ -990,6 +1041,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 let discarded = self.argument(positional, owner, sees);
                 found.add_discarded(&discarded);
                 let term = self.term(name, owner);
+                found.placeables = discarded.placeables.saturating_add(term.placeables);
                 if self.spend(term.len()) {
                     found.add(&term.without_term_arguments(), true);
                 }
@@ -997,6 +1049,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 for (parameter, argument) in named {
                     let argument = self.argument(argument, owner, sees);
                     sees = argument.sees;
+                    found.placeables = found.placeables.saturating_add(argument.placeables);
                     if self.spend(Findings::argument_len(&argument, &term, parameter)) {
                         found.add_argument(&argument, &term, parameter);
                     }
@@ -1021,12 +1074,14 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 // affect the others.
                 let variants: Vec<Findings> = variants
                     .iter()
-                    .map(|variant| self.follow(variant, owner, selector.sees))
+                    .map(|variant| self.pattern(variant, owner, selector.sees))
                     .collect();
                 self.level -= 1;
                 if self.spend(variants.iter().map(Findings::len).sum()) {
                     found.add_variants(&variants);
                 }
+                let most = variants.iter().map(|variant| variant.placeables).max();
+                found.placeables = selector.placeables.saturating_add(most.unwrap_or(0));
                 let sees = variants.iter().map(|variant| variant.sees);
                 found.sees = sees
                     .reduce(|a, b| if a == b { a } else { Sees::Either })
@@ -1107,7 +1162,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         let steps = steps()?;
         self.stack.push(key.to_string());
         self.level += 1;
-        let mut found = self.follow(&steps, &key.into(), sees);
+        let mut found = self.pattern(&steps, &key.into(), sees);
         self.level -= 1;
         self.stack.pop();
         found.depth += 1;

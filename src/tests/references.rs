@@ -832,3 +832,105 @@ fn a_chain_of_references_is_accepted_as_deep_as_fluent_formats_it() {
     // Rejected, rather than overflowing the stack.
     assert!(!bool_is_accepted(&chain(50_000)));
 }
+
+/// `status` has `n` placeables at most, in ways fluent-bundle counts differently.
+#[test]
+fn placeables_are_counted_like_fluent_bundle_does() {
+    let show = "{ $on }";
+    let bool_select =
+        |yes: &str, no: &str| format!("{{ $on ->\n    [true] {yes}\n   *[false] {no}\n}}");
+    // Shows nothing of `$on`, which is Boolean.
+    let many = |n: usize| "{ \"x\" }".repeat(n);
+    for n in [99, 100, 101, 102] {
+        for ftl in [
+            format!("status = {}\n", many(n)),
+            format!("status = text {} text\n", "{ 1 }".repeat(n)),
+            // Nested ones count once.
+            format!("status = {}\n", "{ { { \"x\" } } }".repeat(n)),
+            format!(
+                "m = {}\nstatus = {{ m }}{{ m }}{}\n",
+                many(40),
+                many(n - 82)
+            ),
+            format!("m = text\nstatus = {}\n", "{ m }".repeat(n)),
+            format!("-t = {}\nstatus = {{ -t }}\n", many(n - 1)),
+            format!("m =\n    .a = {}\nstatus = {{ m.a }}\n", many(n - 1)),
+            // Arguments are resolved whether the term uses them or not.
+            format!(
+                "m = {}\n-t = {{ $x }}{{ $x }}\nstatus = {{ -t(x: m) }}\n",
+                many(n - 3)
+            ),
+            format!("m = {}\n-t = text\nstatus = {{ -t(x: m) }}\n", many(n - 1)),
+            format!(
+                "m = {}\n-t = text\nstatus = {{ -t(m, x: 1) }}\n",
+                many(n - 1)
+            ),
+            format!("m = {}\nstatus = {{ NUMBER(1, x: m) }}\n", many(n - 1)),
+            // One variant.
+            format!("status = {}\n", bool_select("x", &many(n - 1))),
+            format!("status = {}\n", bool_select(&many(50), &many(n - 1))),
+            format!(
+                "-t = T\n    .a = {}\nstatus = {{ -t.a ->\n    [x] x\n   *[y] {}\n}}\n",
+                many(50),
+                many(n - 51)
+            ),
+        ] {
+            assert!(!ftl.contains(show));
+            let formats = render(&ftl, "on", "false".into()).is_ok();
+            assert_eq!(formats, n <= 100, "{n}\n{ftl}");
+            assert_eq!(bool_is_accepted(&ftl), formats, "{n}\n{ftl}");
+            let en = format!("# $on (Bool)\n{ftl}");
+            assert_eq!(analyze(&[("en", &en)]).0, formats, "{n}\n{ftl}");
+        }
+    }
+}
+
+/// A structured message is formatted in parts.
+#[test]
+fn placeables_of_structured_messages_count_per_part() {
+    use crate::ElementContract;
+    use crate::prelude::L10nBundle;
+
+    let many = |n: usize| "{ \"x\" }".repeat(n);
+    let contract = MessageContract {
+        message: "status",
+        attribute: None,
+        vars: &[],
+        bool_vars: &[],
+        elements: &[
+            ElementContract {
+                name: "icon",
+                is_term: false,
+            },
+            ElementContract {
+                name: "link",
+                is_term: true,
+            },
+        ],
+    };
+    for (before, term, after) in [(100, 99, 100), (101, 1, 1), (1, 100, 1), (1, 1, 101)] {
+        let ftl = format!(
+            "-link = {}\nstatus = {}{{ $icon }}{}{{ -link }}{}\n",
+            many(term),
+            many(before),
+            many(before),
+            many(after)
+        );
+        let bundle = L10nBundle::new("en", ftl.as_str()).unwrap();
+        let formats = bundle
+            .msg_segments("status", &["icon"], &["link"], None)
+            .is_ok();
+        assert_eq!(formats, (before, term, after) == (100, 99, 100));
+        assert_eq!(
+            validate_ftl(ftl.as_bytes(), &[contract]).is_ok(),
+            formats,
+            "{before} {term}"
+        );
+        let en = ftl.replace("status =", "# $icon (Element)\n# -link (Element)\nstatus =");
+        assert_eq!(
+            analyze(&[("en", &en)]).0,
+            formats,
+            "{before} {term} {after}"
+        );
+    }
+}

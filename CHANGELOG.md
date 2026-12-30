@@ -35,8 +35,11 @@
   `m = { -n }`, `-t = { m } { $x }` (#57). The build now skips the accessor with a
   warning, and `new_external` / `validate_ftl` reject the file.
 - A file with a chain of thousands of references made `validate_ftl` overflow the
-  stack and abort. References deeper than 100 levels, which never format, are now
-  rejected (`ContractViolation::ReferencesTooComplex`).
+  stack and abort. It is now rejected.
+- A message with more than 100 placeables (`{ … }`), counting those of the
+  messages and terms it references, never formats, so its accessor panicked. The
+  build now skips it with a warning, and `new_external` / `validate_ftl` reject the
+  file (`ContractViolation::TooComplex`) (#62).
 
 ## 0.10.1
 

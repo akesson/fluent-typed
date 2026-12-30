@@ -60,8 +60,10 @@ impl Selector {
 /// follows the steps to know whose arguments a variable is.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Step {
-    /// Literal text.
+    /// Text outside braces.
     Text,
+    /// A string or number in braces.
+    Literal,
     Variable {
         name: String,
         usage: Usage,
@@ -89,6 +91,25 @@ pub enum Step {
         selector: Vec<Step>,
         variants: Vec<Vec<Step>>,
     },
+}
+
+impl Step {
+    /// How many steps `steps` have, with those inside them.
+    pub fn count(steps: &[Step]) -> usize {
+        let inside = |step: &Step| match step {
+            Step::Text | Step::Literal | Step::Variable { .. } | Step::Message(_) => 0,
+            Step::Term {
+                positional, named, ..
+            } => Self::count(positional) + named.iter().map(|(_, s)| Self::count(s)).sum::<usize>(),
+            Step::Function {
+                positional, named, ..
+            } => Self::count(positional) + Self::count(named),
+            Step::Select {
+                selector, variants, ..
+            } => Self::count(selector) + variants.iter().map(|v| Self::count(v)).sum::<usize>(),
+        };
+        steps.iter().map(|step| 1 + inside(step)).sum()
+    }
 }
 
 /// What a pattern uses a variable for.
@@ -189,7 +210,7 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
                 Step::Term { name, .. } => (name, RefKind::Term),
                 Step::Message(name) => (name, RefKind::Message),
                 Step::Function { name, .. } => (name, RefKind::Function),
-                Step::Text => continue,
+                Step::Text | Step::Literal => continue,
                 Step::Select {
                     selector, variants, ..
                 } => {
@@ -324,7 +345,7 @@ fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut 
         }
         ast::InlineExpression::Placeable { expression } => expression_steps(expression, steps),
         ast::InlineExpression::StringLiteral { .. }
-        | ast::InlineExpression::NumberLiteral { .. } => steps.push(Step::Text),
+        | ast::InlineExpression::NumberLiteral { .. } => steps.push(Step::Literal),
     }
 }
 
