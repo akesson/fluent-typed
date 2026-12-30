@@ -303,7 +303,9 @@ fn args_impl(vars: &[Variable]) -> String {
         let id = param_name(var);
 
         let impl_ = match var.typ {
-            VarType::Any => format!(r#"        _args.set("{name}", {id});"#),
+            // Converted here, or the generic parameter's lifetime `'a` would apply
+            // to all arguments, and a borrowed `String` doesn't live that long.
+            VarType::Any => format!(r#"        _args.set("{name}", {id}.into());"#),
             VarType::String => format!(r#"        _args.set("{name}", {id}.as_ref());"#),
             VarType::Number => format!(r#"        _args.set("{name}", {id}.into());"#),
             VarType::Bool => {

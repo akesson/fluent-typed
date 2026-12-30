@@ -223,7 +223,7 @@ impl L10nLanguage {
     }
     pub fn msg_menu_tooltip<'a, F0: Into<FluentValue<'a>>>(&self, r#type: F0) -> String {
         let mut _args = FluentArgs::new();
-        _args.set("type", r#type);
+        _args.set("type", r#type.into());
         self.0.attr("menu", "tooltip", Some(_args)).unwrap()
     }
     /// $loop (Element) - a link

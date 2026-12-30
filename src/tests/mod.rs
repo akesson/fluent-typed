@@ -449,3 +449,28 @@ fn without_bidi_isolation_generates_non_isolating_calls() {
 //     let locales = build::generate_from_locales(&locales, &analyzed).unwrap();
 //     write_generated("ld", true, &locales).unwrap();
 // }
+
+/// Every combination of argument types has to compile, whether the arguments
+/// are the message's own or come from messages it references.
+#[test]
+fn mixed_args() {
+    let ftl = r#"# $s (String)
+# $n (Number)
+# $b (Bool)
+own = { $s } { $n } { $b ->
+    [true] on
+   *[false] off
+} { $x } { $y }
+    .attr = { $x } { $s }
+
+# $s (String)
+text = { $s }
+untyped = { $x }
+inferred = { text } { untyped }
+
+# $s (String)
+# $icon (Element)
+structured = { $x } { $icon } { $s }
+"#;
+    assert_gen("mixed_args", "mixed_args", ftl);
+}

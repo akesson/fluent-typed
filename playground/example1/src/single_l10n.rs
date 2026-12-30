@@ -192,7 +192,7 @@ impl L10nLanguage {
     }
     pub fn msg_greeting<'a, F0: Into<FluentValue<'a>>>(&self, gender: F0) -> String {
         let mut _args = FluentArgs::new();
-        _args.set("gender", gender);
+        _args.set("gender", gender.into());
         self.0.msg("greeting", Some(_args)).unwrap()
     }
     pub fn msg_enter_details(&self) -> String {
