@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use fluent_syntax::ast::{Entry, Resource};
@@ -52,7 +54,7 @@ impl LangBundle {
         let mut seen = SeenIds::default();
         let mut errors = Vec::new();
         let mut term_steps = HashMap::new();
-        let mut messages = to_messages(
+        let (mut messages, output) = to_messages(
             &ast,
             deny_duplicate_keys,
             &mut seen,
@@ -70,7 +72,7 @@ impl LangBundle {
             language_id: lang.to_string(),
             messages,
             standalone_comments: standalone_comments(&ast, &lines, &path.display().to_string()),
-            ftl: ftl.to_string(),
+            ftl: output.into_owned(),
             term_steps,
             arg_conflicts,
         })
@@ -135,15 +137,12 @@ impl LangBundle {
             bundle.ftl.push_str(&format!(
                 "\n## ########## Resource: {name} ###############\n\n"
             ));
-            bundle.ftl.push_str(&ftl);
-            bundle.ftl.push('\n');
-
             let file = path.display().to_string();
             bundle
                 .standalone_comments
                 .extend(standalone_comments(&ast, &lines, &file));
 
-            let messages = to_messages(
+            let (messages, ftl) = to_messages(
                 &ast,
                 deny_duplicate_keys,
                 &mut seen,
@@ -153,6 +152,8 @@ impl LangBundle {
                 &mut errors,
             );
             bundle.messages.extend(messages);
+            bundle.ftl.push_str(&ftl);
+            bundle.ftl.push('\n');
         }
 
         if errors.is_empty() {
@@ -207,41 +208,62 @@ fn format_parse_error(ftl: &str, lines: &LineIndex, path: &Path, error: &ParserE
     out
 }
 
-/// Cross-file bookkeeping for one locale's parse pass. Tracks every message
-/// id (with attribute, for duplicate-message detection), and every term and
-/// message bare name (for term/message collision detection across resource
-/// files of the same locale).
+/// Cross-file bookkeeping for one locale's parse pass: where every term and
+/// message was first defined, to detect duplicates and names used for both.
 #[derive(Default)]
 struct SeenIds {
-    messages: HashMap<String, (PathBuf, usize)>,
     term_names: HashMap<String, (PathBuf, usize)>,
     message_names: HashMap<String, (PathBuf, usize)>,
 }
 
-/// Parse the messages of one resource file. Duplicate keys are pushed onto
-/// `errors` (and the duplicate is skipped) rather than aborting, so every
-/// duplicate in the locale is reported.
+/// Parse the messages of one resource file, and return them with the file's
+/// contents. A second definition of a message or term is left out of both:
+/// fluent-bundle ignores it, attributes included, and refuses the file. With
+/// `deny_duplicate_keys`, each is pushed onto `errors` too, rather than aborting,
+/// so every duplicate in the locale is reported.
 ///
 /// `seen.term_names` and `seen.message_names` track the bare names seen across
 /// every file of the locale so far, so a term and message that share a name
 /// can be reported with both source locations. This collision is always an
 /// error — fluent-bundle stores terms and messages under the same key and
 /// would crash at resource-load time.
-fn to_messages(
+fn to_messages<'a>(
     ast: &Resource<&str>,
     deny_duplicate_keys: bool,
     seen: &mut SeenIds,
     term_steps: &mut HashMap<String, Vec<Step>>,
     path: &Path,
-    lines: &LineIndex,
+    lines: &LineIndex<'a>,
     errors: &mut Vec<BuildError>,
-) -> Vec<Message> {
+) -> (Vec<Message>, Cow<'a, str>) {
     let file = path.display().to_string();
     let mut messages = Vec::new();
-    for entry in &ast.body {
+    let mut duplicates: Vec<Range<usize>> = Vec::new();
+    for (i, entry) in ast.body.iter().enumerate() {
+        let mut is_duplicate = |first: Option<&(PathBuf, usize)>, key: String, line: usize| {
+            let Some((original, original_line)) = first else {
+                return false;
+            };
+            if deny_duplicate_keys {
+                errors.push(BuildError::DuplicateKey {
+                    key,
+                    original: original.clone(),
+                    original_line: *original_line,
+                    duplicate: path.to_path_buf(),
+                    duplicate_line: line,
+                });
+            }
+            let next = ast.body.get(i + 1).map(|next| first_line(next, lines));
+            duplicates.push(line..next.unwrap_or(usize::MAX));
+            true
+        };
         let m = match entry {
             Entry::Term(t) => {
                 let line = lines.line_of(t.id.name);
+                let first = seen.term_names.get(t.id.name);
+                if is_duplicate(first, format!("-{}", t.id.name), line) {
+                    continue;
+                }
                 if let Some((msg_path, msg_line)) = seen.message_names.get(t.id.name) {
                     errors.push(BuildError::TermMessageCollision {
                         name: t.id.name.to_owned(),
@@ -252,14 +274,10 @@ fn to_messages(
                     });
                 }
                 seen.term_names
-                    .entry(t.id.name.to_owned())
-                    .or_insert_with(|| (path.to_path_buf(), line));
-                if !term_steps.contains_key(t.id.name) {
-                    term_steps.insert(t.id.name.to_owned(), find_steps(&t.value));
-                    for a in &t.attributes {
-                        term_steps
-                            .insert(format!("{}.{}", t.id.name, a.id.name), find_steps(&a.value));
-                    }
+                    .insert(t.id.name.to_owned(), (path.to_path_buf(), line));
+                term_steps.insert(t.id.name.to_owned(), find_steps(&t.value));
+                for a in &t.attributes {
+                    term_steps.insert(format!("{}.{}", t.id.name, a.id.name), find_steps(&a.value));
                 }
                 continue;
             }
@@ -267,6 +285,10 @@ fn to_messages(
             _ => continue,
         };
         let m_line = lines.line_of(m.id.name);
+        let first = seen.message_names.get(m.id.name);
+        if is_duplicate(first, m.id.name.to_owned(), m_line) {
+            continue;
+        }
         if let Some((term_path, term_line)) = seen.term_names.get(m.id.name) {
             errors.push(BuildError::TermMessageCollision {
                 name: m.id.name.to_owned(),
@@ -277,28 +299,22 @@ fn to_messages(
             });
         }
         seen.message_names
-            .entry(m.id.name.to_owned())
-            .or_insert_with(|| (path.to_path_buf(), m_line));
-        for msg in Message::parse(m, lines, &file) {
-            if deny_duplicate_keys {
-                let seen_key = msg.id.to_string();
-                if let Some((original, original_line)) = seen.messages.get(&seen_key) {
-                    errors.push(BuildError::DuplicateKey {
-                        key: msg.id.message.clone(),
-                        original: original.clone(),
-                        original_line: *original_line,
-                        duplicate: path.to_path_buf(),
-                        duplicate_line: msg.line,
-                    });
-                    continue;
-                }
-                seen.messages
-                    .insert(seen_key, (path.to_path_buf(), msg.line));
-            }
-            messages.push(msg);
-        }
+            .insert(m.id.name.to_owned(), (path.to_path_buf(), m_line));
+        messages.extend(Message::parse(m, lines, &file));
     }
-    messages
+    (messages, lines.text_without(&duplicates))
+}
+
+/// The line `entry` starts at, with its comment.
+fn first_line(entry: &Entry<&str>, lines: &LineIndex) -> usize {
+    let (comment, name) = match entry {
+        Entry::Message(m) => (m.comment.as_ref(), m.id.name),
+        Entry::Term(t) => (t.comment.as_ref(), t.id.name),
+        Entry::Comment(c) | Entry::GroupComment(c) | Entry::ResourceComment(c) => (Some(c), ""),
+        Entry::Junk { content } => (None, *content),
+    };
+    let first = comment.and_then(|c| c.content.first().copied());
+    lines.line_of(first.unwrap_or(name))
 }
 
 /// Collect the lines of every standalone `#` comment (an `Entry::Comment` — a

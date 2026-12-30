@@ -18,6 +18,10 @@
   is unused too, both are reported.
 
 ### Fixed
+- With `with_allow_duplicate_keys`, a duplicate built but made loading the
+  language panic. The first definition is now used, and the others are left out of
+  the generated `.ftl` (#61). Duplicates that also got past the default check, of a
+  term or of a message with other attributes, are now a build error like the rest.
 - An accessor with both a `(String)` and an untyped argument didn't compile.
 - A `(Bool)` argument used outside a `[true]`/`[false]` selector in a
   *referenced* message, or in a term after a nested term, rendered as the text

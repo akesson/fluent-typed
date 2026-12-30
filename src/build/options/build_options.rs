@@ -168,8 +168,9 @@ impl BuildOptions {
         self
     }
 
-    /// Allow duplicate message keys within a language instead of failing the
-    /// build. Duplicates are denied by default.
+    /// Allow a message or term to be defined more than once within a language
+    /// instead of failing the build, which is the default. The first definition
+    /// is used, with only its attributes.
     pub fn with_allow_duplicate_keys(mut self) -> Self {
         self.deny_duplicate_keys = false;
         self

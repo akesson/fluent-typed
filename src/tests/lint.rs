@@ -581,6 +581,76 @@ fn a_duplicate_key_generates_the_accessor_only_once() {
     );
 }
 
+/// Duplicates of a message, a term, and a message with other attributes, in one
+/// file and in another one.
+const DUPLICATES: [(&str, &str); 2] = [
+    (
+        "a.ftl",
+        "-t = Term\n# First\nhello = One { -t }\n    .tip = Tip\n# Second\nhello = Two\n    more\n\
+         \n# About bye\n# $x (String)\nbye = Bye { $x }\n-t = Other\n    .a = x\n",
+    ),
+    (
+        "b.ftl",
+        "bye =\n    .title = Title\n### Section\n\nlast = Last\nhello = { $y ->\n    [a] A\n   *[b] B\n}",
+    ),
+];
+
+fn load_duplicates(dir: &str, allow: bool) -> Result<LangBundle, BuildError> {
+    let folder = std::path::PathBuf::from(format!("target/test-lint/{dir}/en"));
+    std::fs::create_dir_all(&folder).unwrap();
+    for (file, ftl) in DUPLICATES {
+        std::fs::write(folder.join(file), ftl).unwrap();
+    }
+    LangBundle::from_folder(&folder, "en", !allow).map_err(BuildError::Multiple)
+}
+
+#[test]
+fn allowed_duplicates_load_with_the_first_definition() {
+    use crate::prelude::{FluentArgs, L10nBundle};
+
+    let loaded = load_duplicates("dup-allowed", true).unwrap();
+    let ids: Vec<String> = loaded.messages.iter().map(|m| m.id.to_string()).collect();
+    assert_eq!(
+        ids,
+        [
+            "message 'hello'",
+            "message 'hello' with attribute 'tip'",
+            "message 'bye'",
+            "message 'last'"
+        ]
+    );
+    let bundle = L10nBundle::new_without_isolation("en", loaded.ftl.as_str()).unwrap();
+    let mut args = FluentArgs::new();
+    args.set("x", "x");
+    assert_eq!(bundle.msg("hello", None).unwrap(), "One Term");
+    assert_eq!(bundle.attr("hello", "tip", None).unwrap(), "Tip");
+    assert_eq!(bundle.msg("bye", Some(args)).unwrap(), "Bye x");
+    assert_eq!(bundle.msg("last", None).unwrap(), "Last");
+    // Nothing else is dropped.
+    assert!(loaded.ftl.contains("# About bye\n# $x (String)\nbye"));
+    assert!(loaded.ftl.contains("### Section"));
+}
+
+#[test]
+fn duplicate_terms_and_attributes_are_denied_too() {
+    let BuildError::Multiple(errors) = load_duplicates("dup-denied", false).unwrap_err() else {
+        panic!("expected BuildError::Multiple");
+    };
+    let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    for (error, (at, what)) in errors.iter().zip([
+        (
+            "a.ftl:6: ",
+            "message 'hello' is defined twice, first at line 3",
+        ),
+        ("a.ftl:12: ", "term '-t' is defined twice, first at line 1"),
+        ("b.ftl:1: ", "message 'bye' is defined twice"),
+        ("b.ftl:6: ", "message 'hello' is defined twice"),
+    ]) {
+        assert!(error.contains(at) && error.contains(what), "{error}");
+    }
+}
+
 #[test]
 fn a_deny_failure_message_does_not_mention_strict_mode() {
     let err = build_at(

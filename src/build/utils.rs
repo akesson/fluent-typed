@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Write `content` to `path` only when it differs from the file's current
@@ -67,6 +69,16 @@ impl<'a> LineIndex<'a> {
             .filter(|&&b| b & 0xC0 != 0x80)
             .count();
         (line, col + 1)
+    }
+
+    /// The text without the lines in `ranges`, which are 1-based.
+    pub fn text_without(&self, ranges: &[Range<usize>]) -> Cow<'a, str> {
+        if ranges.is_empty() {
+            return Cow::Borrowed(self.src);
+        }
+        let lines = self.src.split_inclusive('\n').zip(1..);
+        let kept = lines.filter(|(_, line)| !ranges.iter().any(|r| r.contains(line)));
+        Cow::Owned(kept.map(|(text, _)| text).collect())
     }
 
     /// The text of 1-based `line`, without its line ending.

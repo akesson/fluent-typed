@@ -146,9 +146,14 @@ impl fmt::Display for BuildError {
                 } else {
                     format!("{}:{original_line}", original.display())
                 };
+                let kind = if key.starts_with('-') {
+                    "term"
+                } else {
+                    "message"
+                };
                 write!(
                     f,
-                    "{}:{duplicate_line}: message '{key}' is defined twice, first at {first}. \
+                    "{}:{duplicate_line}: {kind} '{key}' is defined twice, first at {first}. \
                      Remove or rename one.",
                     duplicate.display(),
                 )
