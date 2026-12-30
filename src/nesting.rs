@@ -5,12 +5,12 @@
 
 use crate::error::L10nError;
 
-/// How deeply `{` and `(` can nest. fluent-bundle formats at most 100 nested
-/// placeables, so nothing deeper is of use.
+/// How deeply `{` and `(` can nest. Nothing useful comes near: fluent-bundle
+/// formats at most 100 placeables in one message.
 pub(crate) const MAX_NESTING: usize = 100;
 
-/// Where the first message or term starts that nests deeper than
-/// [`MAX_NESTING`], as a byte offset.
+/// The 1-based line where the first message or term starts that nests deeper
+/// than [`MAX_NESTING`].
 ///
 /// This follows the parser as far as nesting goes. After a syntax error, the
 /// parser continues at the next line that looks like an entry, whatever came
@@ -18,17 +18,17 @@ pub(crate) const MAX_NESTING: usize = 100;
 /// done with the entry or gives up on it, which keeps this linear.
 pub(crate) fn find_too_deep(ftl: &str) -> Option<usize> {
     let ftl = ftl.as_bytes();
-    line_starts(ftl).find(|&start| {
+    let is_too_deep = |start: usize| {
         entry_pattern(&ftl[start..]).is_some_and(|p| depth(p, MAX_NESTING) > MAX_NESTING)
-    })
+    };
+    line_starts(ftl).position(is_too_deep).map(|i| i + 1)
 }
 
 /// Reject `ftl` if parsing it could overflow the stack.
 pub(crate) fn check_nesting(ftl: &str) -> Result<(), L10nError> {
-    let Some(start) = find_too_deep(ftl) else {
+    let Some(line) = find_too_deep(ftl) else {
         return Ok(());
     };
-    let line = ftl[..start].matches('\n').count() + 1;
     Err(L10nError::ResourceParse(vec![format!(
         "{} (in the entry starting at line {line})",
         too_deep_message()
@@ -195,7 +195,7 @@ mod tests {
             assert!(is_rejected(&format!("{broken}{deep}")), "{broken:?}");
             assert_eq!(
                 find_too_deep(&format!("{broken}{deep}")),
-                Some(broken.len()),
+                Some(broken.matches('\n').count() + 1),
                 "{broken:?}"
             );
             assert!(!is_rejected(&broken.repeat(500)), "{broken:?}");

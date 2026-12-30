@@ -169,8 +169,7 @@ impl LangBundle {
 /// Parse an FTL string, turning any parse errors into a [`BuildError::FtlParse`]
 /// that names the file, line and column of each error.
 fn parse_ftl<'a>(ftl: &'a str, path: &Path) -> Result<Resource<&'a str>, BuildError> {
-    if let Some(start) = find_too_deep(ftl) {
-        let line = LineIndex::new(ftl).line_at_byte(start);
+    if let Some(line) = find_too_deep(ftl) {
         return Err(BuildError::FtlParse {
             path: path.to_path_buf(),
             errors: vec![format!("{}:{line}: {}", path.display(), too_deep_message())],

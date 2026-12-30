@@ -40,7 +40,7 @@
 
 - A few KB of nested `{` or `(` in an external file overflowed the stack and
   aborted the app. `new_external`, `validate_ftl`, `L10nBundle::new` and the build
-  now reject files that nest more than 100 levels deep, which never format (#63).
+  now reject files that nest more than 100 levels deep (#63).
 
 ## 0.10.1
 
