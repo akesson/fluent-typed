@@ -209,14 +209,19 @@ fn unresolved_references(
 ) -> Vec<String> {
     let id = &msg.id;
 
-    // What the default locale selects by, as `(variable, key)`: the strings it
-    // uses for an argument.
+    // What the default locale's messages select by, as `(variable, key)`: the
+    // strings they use for an argument. Terms don't count: nothing says that
+    // the author of `[one]` in a term meant a string.
     let default_uses =
         Resolver::new(default).uses(&id.message, id.attribute.as_deref(), &msg.steps);
     let words: HashSet<(&str, &str)> = default_uses
         .iter()
-        .filter_map(|u| match &u.used.as_ref()?.usage {
-            Usage::Selector { keys, .. } => Some(keys.iter().map(|k| (&*u.variable, &**k))),
+        .filter(|u| !u.owner.starts_with('-'))
+        .filter_map(|u| match u.used.as_ref() {
+            Some(Use { usage, route }) if *route == Route::Direct => match &**usage {
+                Usage::Selector { keys, .. } => Some(keys.iter().map(|k| (&*u.variable, &**k))),
+                _ => None,
+            },
             _ => None,
         })
         .flatten()
@@ -361,7 +366,7 @@ fn misuse(typ: VarType, used: &Use, is_word: impl Fn(&str) -> bool) -> Option<&'
         (Route::AsText, VarType::Number) | (Route::InText, _) => false,
         (Route::AsText, _) => !is_number_key(key) || is_plural_category(key),
     };
-    let fits = match &used.usage {
+    let fits = match &*used.usage {
         Usage::Text => true,
         Usage::Number => is_number,
         // With only a default, no distinction is meant. Of two variants with

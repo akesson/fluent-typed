@@ -8,6 +8,7 @@
 //! held to exactly the rules a build-time locale is held to.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use fluent_syntax::ast;
 
@@ -105,6 +106,16 @@ pub enum Usage {
     },
 }
 
+impl Usage {
+    /// How many keys it has to be described with, at least one.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Selector { keys, .. } => keys.len(),
+            Self::Text | Self::Number => 1,
+        }
+    }
+}
+
 /// How a value gets to where it's used.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 pub enum Route {
@@ -120,7 +131,7 @@ pub enum Route {
 /// What a variable is used for, and how its value gets there.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct Use {
-    pub usage: Usage,
+    pub usage: Rc<Usage>,
     pub route: Route,
 }
 
@@ -129,7 +140,7 @@ impl Use {
     /// where its two values pick different variants. One key is enough, unless
     /// it's the default's: that variant is also what the other value picks.
     pub fn suits_bool(&self) -> bool {
-        let Usage::Selector { keys, default } = &self.usage else {
+        let Usage::Selector { keys, default } = &*self.usage else {
             return false;
         };
         let picked = |value: &str| keys.iter().position(|k| k == value).unwrap_or(*default);

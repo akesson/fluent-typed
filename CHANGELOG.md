@@ -31,7 +31,7 @@
   warning, and `new_external` / `validate_ftl` reject the file.
 - A file with a chain of thousands of references made `validate_ftl` overflow the
   stack and abort. References deeper than 100 levels, which never format, are now
-  rejected (`ContractViolation::ReferencesTooDeep`).
+  rejected (`ContractViolation::ReferencesTooComplex`).
 
 ## 0.10.1
 

@@ -32,6 +32,12 @@ const KNOWN_FUNCTIONS: &[&str] = &["NUMBER"];
 /// nothing deeper formats. It also keeps the [`Resolver`]'s recursion bounded.
 const MAX_REFERENCE_DEPTH: usize = 100;
 
+/// How many findings the [`Resolver`] handles, plus how many more for each
+/// accessor. What an accessor can format has a few hundred at most, but a small
+/// file can be made to combine into billions.
+const MAX_FINDINGS: usize = 1_000_000;
+const MAX_FINDINGS_PER_ACCESSOR: usize = 1_000;
+
 /// The compiled contract of one generated message accessor: which message (or
 /// attribute) it resolves, which arguments it fills, and — for structured
 /// messages — the exact `(Element)` marker sequence it splits on.
@@ -194,9 +200,10 @@ pub enum ContractViolation {
         /// `["a", "b", "a"]`. Terms are rendered as `-term`.
         cycle: Vec<String>,
     },
-    /// The message references others through more than 100 levels, which
-    /// fluent-bundle refuses to format.
-    ReferencesTooDeep {
+    /// The message references others through more than 100 levels, or in so
+    /// many combinations that they can't be checked. fluent-bundle refuses to
+    /// format either.
+    ReferencesTooComplex {
         /// The accessor's message, rendered as `message` or
         /// `message.attribute`.
         message: String,
@@ -320,9 +327,10 @@ impl fmt::Display for ContractViolation {
             Self::CyclicReference { cycle } => {
                 write!(f, "references form a cycle: {}", cycle.join(" -> "))
             }
-            Self::ReferencesTooDeep { message } => write!(
+            Self::ReferencesTooComplex { message } => write!(
                 f,
-                "the references of '{message}' go more than {MAX_REFERENCE_DEPTH} levels deep",
+                "the references of '{message}' are too complex to format: more than \
+                 {MAX_REFERENCE_DEPTH} levels deep, or too many combinations",
             ),
             Self::UnknownVariableInReference {
                 message,
@@ -612,6 +620,8 @@ pub(crate) struct Resolver<'g, G: RefGraph> {
     /// The patterns already followed, by whose arguments they saw at first.
     /// Each is followed only once, whatever happens to its text.
     followed: FxHashMap<(String, Sees), Rc<Findings>>,
+    /// How many more findings to handle (see [`MAX_FINDINGS`]).
+    budget: usize,
 }
 
 /// A variable that fluent-bundle looks up in the accessor's arguments.
@@ -670,6 +680,10 @@ impl Findings {
         }
     }
 
+    fn len(&self) -> usize {
+        self.uses.len() + self.shown.len()
+    }
+
     /// Add the uses in `other`, but not its text.
     fn add_uses(&mut self, other: &Self) {
         self.uses.extend(other.uses.iter().cloned());
@@ -701,7 +715,7 @@ impl Findings {
     }
 
     /// Add `other`, whose text is used for `usage`, having come by `route`.
-    fn add_used(&mut self, other: &Self, usage: &Usage, route: Route) {
+    fn add_used(&mut self, other: &Self, usage: &Rc<Usage>, route: Route) {
         self.add_uses(other);
         for (variable, by) in &other.shown {
             let used = Use {
@@ -710,6 +724,14 @@ impl Findings {
             };
             self.uses.insert((variable.clone(), Some(used)));
         }
+    }
+
+    /// How many findings [`Self::add_argument`] handles.
+    fn argument_len(argument: &Self, term: &Self, parameter: &str) -> usize {
+        let is_it = |v: &Variable| v.of_term && &*v.name == parameter;
+        let uses = term.uses.iter().filter(|(v, _)| is_it(v)).count();
+        let shown = term.shown.iter().filter(|(v, _)| is_it(v)).count();
+        argument.len().saturating_mul((uses + shown).max(1))
     }
 
     /// Add `argument`, passed to `term` as `parameter`. What happens to it is
@@ -753,6 +775,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             reported: FxHashSet::default(),
             stack: Vec::new(),
             followed: FxHashMap::default(),
+            budget: MAX_FINDINGS,
         }
     }
 
@@ -781,6 +804,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             } else if bool_vars.contains(&used.variable.as_str())
                 && let Some(how) = &used.used
                 && !how.suits_bool()
+                // The violation has a copy of the keys.
+                && self.spend(how.usage.size())
             {
                 self.report(misused_bool(used, &how.usage));
             }
@@ -798,9 +823,11 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     ) -> Vec<ArgumentUse> {
         let accessor = render_reference(message, attribute);
         self.stack = vec![accessor.clone()];
+        self.budget += MAX_FINDINGS_PER_ACCESSOR;
         let found = self.follow(steps, &accessor.into(), Sees::Accessor);
+        let text = Rc::new(Usage::Text);
         let shown = found.shown.into_iter().map(|(variable, route)| {
-            let usage = Usage::Text;
+            let usage = text.clone();
             (variable, Some(Use { usage, route }))
         });
         found
@@ -825,6 +852,20 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         }
     }
 
+    /// Whether there's budget to handle `findings` more. If not, that's reported
+    /// and nothing more is handled: the file is rejected anyway.
+    fn spend(&mut self, findings: usize) -> bool {
+        if let Some(left) = self.budget.checked_sub(findings) {
+            self.budget = left;
+            return true;
+        }
+        self.budget = 0;
+        self.report(ContractViolation::ReferencesTooComplex {
+            message: self.stack[0].clone(),
+        });
+        false
+    }
+
     /// Follow the `steps` of `owner`'s pattern like fluent-bundle does, where
     /// it `sees` those arguments at first.
     fn follow(&mut self, steps: &[Step], owner: &Rc<str>, sees: Sees) -> Findings {
@@ -832,7 +873,9 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         for step in steps {
             let part = self.step(step, owner, found.sees);
             found.sees = part.sees;
-            found.add(&part, steps.len() == 1);
+            if self.spend(part.len()) {
+                found.add(&part, steps.len() == 1);
+            }
         }
         found
     }
@@ -855,14 +898,16 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     if *usage == Usage::Text {
                         found.shown.insert((variable, route));
                     } else {
-                        let usage = usage.clone();
+                        let usage = Rc::new(usage.clone());
                         found.uses.insert((variable, Some(Use { usage, route })));
                     }
                 }
             }
             Step::Message(name) => {
                 let message = self.message(name, owner, sees);
-                found.add(&message, true);
+                if self.spend(message.len()) {
+                    found.add(&message, true);
+                }
                 found.sees = message.sees;
             }
             Step::Function {
@@ -881,7 +926,9 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     found.sees = argument.sees;
                     // `NUMBER()` only uses its first argument.
                     match (name.as_str(), i) {
-                        ("NUMBER", 0) => found.add_used(&argument, &Usage::Number, Route::AsText),
+                        ("NUMBER", 0) => {
+                            found.add_used(&argument, &Rc::new(Usage::Number), Route::AsText)
+                        }
                         ("NUMBER", _) => found.add_discarded(&argument),
                         _ => found.add(&argument, false),
                     }
@@ -899,12 +946,16 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 let discarded = self.follow(positional, owner, sees);
                 found.add_discarded(&discarded);
                 let term = self.term(name, owner);
-                found.add(&term.without_term_arguments(), true);
+                if self.spend(term.len()) {
+                    found.add(&term.without_term_arguments(), true);
+                }
                 let mut sees = discarded.sees;
                 for (parameter, argument) in named {
                     let argument = self.follow(argument, owner, sees);
                     sees = argument.sees;
-                    found.add_argument(&argument, &term, parameter);
+                    if self.spend(Findings::argument_len(&argument, &term, parameter)) {
+                        found.add_argument(&argument, &term, parameter);
+                    }
                 }
                 // This is where fluent-bundle forgets a term's arguments.
                 found.sees = Sees::Accessor;
@@ -915,13 +966,15 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 variants,
             } => {
                 let selector = self.follow(selector, owner, sees);
-                found.add_used(&selector, usage, Route::AsText);
+                found.add_used(&selector, &Rc::new(usage.clone()), Route::AsText);
                 found.sees = selector.sees;
                 // Only one variant is resolved, so a term in one doesn't
                 // affect the others.
                 for (i, variant) in variants.iter().enumerate() {
                     let variant = self.follow(variant, owner, selector.sees);
-                    found.add(&variant, true);
+                    if self.spend(variant.len()) {
+                        found.add(&variant, true);
+                    }
                     if i == 0 {
                         found.sees = variant.sees;
                     } else if found.sees != variant.sees {
@@ -990,7 +1043,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         let state = (key, sees);
         let known = self.followed.get(&state).cloned();
         if level + known.as_ref().map_or(0, |f| f.depth - 1) > MAX_REFERENCE_DEPTH {
-            self.report(ContractViolation::ReferencesTooDeep {
+            self.report(ContractViolation::ReferencesTooComplex {
                 message: self.stack[0].clone(),
             });
             return Rc::new(Findings::new(sees));

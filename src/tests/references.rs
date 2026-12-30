@@ -222,6 +222,7 @@ const TYPED: Pieces = Pieces {
         "{ $n }",
         "{ NUMBER($n) }",
         "{ $n ->\n    [1] P\n   *[other] Q\n}",
+        "{ $n ->\n    [one] P\n   *[other] Q\n}",
         "{ NUMBER($n) ->\n    [one] P\n   *[other] Q\n}",
         "{ $n ->\n    [word] P\n   *[thing] Q\n}",
     ],
@@ -693,6 +694,38 @@ fn checking_takes_time_in_proportion_to_the_file() {
     let start = std::time::Instant::now();
     assert!(!bool_is_accepted(&ftl));
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_file_that_combines_into_too_much_is_rejected() {
+    let many = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let selects = many(2000, &|i| format!("{{ $x ->\n    [k{i}] a\n   *[o] b\n}}"));
+    let keys = many(20_000, &|i| format!("    [k{i}] a\n"));
+    for ftl in [
+        // Every variable in `m` with every selector in `-t`.
+        format!(
+            "m = {}\n-t = {selects}\nstatus = {{ -t(x: m) }}\n",
+            many(6000, &|i| format!("{{ $a{i} }}"))
+        ),
+        // Every message with every key.
+        format!(
+            "{}-t = {{ $x ->\n{keys}   *[o] b\n}}\nm = {}\nstatus = {{ -t(x: m) }}\n",
+            many(5000, &|i| format!("m{i} = {{ $on }}\n")),
+            many(5000, &|i| format!("{{ m{i} }}")),
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        assert!(!bool_is_accepted(&ftl));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn a_plural_selector_does_not_make_its_own_argument_a_string() {
+    let en = "# $n (String)\na = { $n }\n-n = N\n\
+              -t = { -n } { $n ->\n    [one] item\n   *[other] items\n}\nstatus = { a } { -t }\n";
+    assert_eq!(render(en, "n", "1".into()).unwrap(), "1 N items");
+    assert!(!analyze(&[("en", en)]).0);
 }
 
 /// `status` referencing `length` messages, each through the one before it.
