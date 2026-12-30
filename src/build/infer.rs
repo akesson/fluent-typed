@@ -21,14 +21,9 @@ use crate::ftl_refs::refs_and_selectors;
 /// Messages by `(message, attribute)`.
 pub(crate) type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
 
-/// Index messages by id. The first occurrence wins, which is significant when
-/// duplicate keys are allowed.
+/// Index messages by id. The ids are unique: only first definitions are loaded.
 pub(crate) fn index(messages: &[Message]) -> ById<'_> {
-    let mut by_id: ById = HashMap::with_capacity(messages.len());
-    for m in messages {
-        by_id.entry(m.id.key()).or_insert(m);
-    }
-    by_id
+    messages.iter().map(|m| (m.id.key(), m)).collect()
 }
 
 /// The patterns of one locale, for the [`Resolver`]: collected while parsing,
@@ -164,10 +159,6 @@ pub(crate) fn infer_arguments(
     let by_id = &patterns.by_id;
     let mut resolver = Resolver::new(&patterns);
     for (idx, msg) in messages.iter().enumerate().filter(|(_, m)| references(m)) {
-        // Only the first definition of a duplicated key is generated.
-        if !std::ptr::eq(by_id[&msg.id.key()], msg) {
-            continue;
-        }
         let sources = referenced_messages(msg, by_id);
         // Text that is only passed to a term which ignores it is discarded. Its
         // variables have to be passed, but can't be misused.

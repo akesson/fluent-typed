@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
@@ -72,7 +71,7 @@ impl LangBundle {
             language_id: lang.to_string(),
             messages,
             standalone_comments: standalone_comments(&ast, &lines, &path.display().to_string()),
-            ftl: output.into_owned(),
+            ftl: output,
             term_steps,
             arg_conflicts,
         })
@@ -227,15 +226,15 @@ struct SeenIds {
 /// can be reported with both source locations. This collision is always an
 /// error — fluent-bundle stores terms and messages under the same key and
 /// would crash at resource-load time.
-fn to_messages<'a>(
+fn to_messages(
     ast: &Resource<&str>,
     deny_duplicate_keys: bool,
     seen: &mut SeenIds,
     term_steps: &mut HashMap<String, Vec<Step>>,
     path: &Path,
-    lines: &LineIndex<'a>,
+    lines: &LineIndex,
     errors: &mut Vec<BuildError>,
-) -> (Vec<Message>, Cow<'a, str>) {
+) -> (Vec<Message>, String) {
     let file = path.display().to_string();
     let mut messages = Vec::new();
     let mut duplicates: Vec<Range<usize>> = Vec::new();
@@ -277,7 +276,11 @@ fn to_messages<'a>(
                     .insert(t.id.name.to_owned(), (path.to_path_buf(), line));
                 term_steps.insert(t.id.name.to_owned(), find_steps(&t.value));
                 for a in &t.attributes {
-                    term_steps.insert(format!("{}.{}", t.id.name, a.id.name), find_steps(&a.value));
+                    // The first one is used, if it's repeated.
+                    let name = format!("{}.{}", t.id.name, a.id.name);
+                    term_steps
+                        .entry(name)
+                        .or_insert_with(|| find_steps(&a.value));
                 }
                 continue;
             }
@@ -300,7 +303,24 @@ fn to_messages<'a>(
         }
         seen.message_names
             .insert(m.id.name.to_owned(), (path.to_path_buf(), m_line));
-        messages.extend(Message::parse(m, lines, &file));
+        // fluent-bundle accepts a repeated attribute, but uses the first one.
+        let mut parsed: Vec<Message> = Vec::new();
+        for msg in Message::parse(m, lines, &file) {
+            let Some(first) = parsed.iter().find(|known| known.id == msg.id) else {
+                parsed.push(msg);
+                continue;
+            };
+            if deny_duplicate_keys {
+                errors.push(BuildError::DuplicateKey {
+                    key: msg.id.message.clone(),
+                    original: path.to_path_buf(),
+                    original_line: first.line,
+                    duplicate: path.to_path_buf(),
+                    duplicate_line: msg.line,
+                });
+            }
+        }
+        messages.extend(parsed);
     }
     (messages, lines.text_without(&duplicates))
 }
@@ -313,8 +333,12 @@ fn first_line(entry: &Entry<&str>, lines: &LineIndex) -> usize {
         Entry::Comment(c) | Entry::GroupComment(c) | Entry::ResourceComment(c) => (Some(c), ""),
         Entry::Junk { content } => (None, *content),
     };
-    let first = comment.and_then(|c| c.content.first().copied());
-    lines.line_of(first.unwrap_or(name))
+    match comment.map(|c| c.content.first()) {
+        Some(Some(first)) => lines.line_of(first),
+        // The parser only leaves out the content of a bare `#` that ends the file.
+        Some(None) => lines.line_at_byte(usize::MAX),
+        None => lines.line_of(name),
+    }
 }
 
 /// Collect the lines of every standalone `#` comment (an `Entry::Comment` — a

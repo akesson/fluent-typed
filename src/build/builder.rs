@@ -151,16 +151,12 @@ impl Builder {
     }
 
     /// The messages to generate: the default locale's, in declaration order,
-    /// restricted to the ids that survived cross-locale analysis. An id is
-    /// emitted only once, even if duplicate keys were allowed and the default
-    /// locale defines it more than once.
+    /// restricted to the ids that survived cross-locale analysis.
     fn messages<'a>(&self, default: &'a LangBundle, common: &HashSet<Id>) -> Vec<&'a Message> {
-        let mut seen = HashSet::new();
         default
             .messages
             .iter()
             .filter(|msg| common.contains(&msg.id))
-            .filter(|msg| seen.insert(&msg.id))
             .collect()
     }
 }

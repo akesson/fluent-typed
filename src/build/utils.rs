@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -71,14 +70,17 @@ impl<'a> LineIndex<'a> {
         (line, col + 1)
     }
 
-    /// The text without the lines in `ranges`, which are 1-based.
-    pub fn text_without(&self, ranges: &[Range<usize>]) -> Cow<'a, str> {
-        if ranges.is_empty() {
-            return Cow::Borrowed(self.src);
-        }
+    /// The text without the lines in `ranges`, which are 1-based and in order.
+    pub fn text_without(&self, ranges: &[Range<usize>]) -> String {
+        let mut ranges = ranges.iter().peekable();
         let lines = self.src.split_inclusive('\n').zip(1..);
-        let kept = lines.filter(|(_, line)| !ranges.iter().any(|r| r.contains(line)));
-        Cow::Owned(kept.map(|(text, _)| text).collect())
+        lines
+            .filter(|(_, line)| {
+                while ranges.next_if(|range| range.end <= *line).is_some() {}
+                !ranges.peek().is_some_and(|range| range.contains(line))
+            })
+            .map(|(text, _)| text)
+            .collect()
     }
 
     /// The text of 1-based `line`, without its line ending.

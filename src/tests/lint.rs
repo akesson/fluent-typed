@@ -652,6 +652,56 @@ fn duplicate_terms_and_attributes_are_denied_too() {
 }
 
 #[test]
+fn an_allowed_duplicate_is_left_out_whatever_follows() {
+    use crate::prelude::L10nBundle;
+
+    for next in [
+        "",
+        "\n",
+        "#",
+        "\n##",
+        "\n###",
+        "#\n",
+        "# \n",
+        "#\n#",
+        "# x\n",
+        "\n# x\n\n",
+        "#\nlast = x\n",
+        "#\n# x\nlast = x\n",
+        "-last = x\n",
+        "\n\nlast = x",
+        "##\n\nlast = x\n",
+        "# x\r\nlast = x\r\n",
+    ] {
+        let ftl = format!("hello = One\nhello = Two\n    more\n{next}");
+        let ftl = LangBundle::from_ftl(&ftl, "a.ftl", "en", false)
+            .unwrap()
+            .ftl;
+        assert_eq!(
+            ftl,
+            format!("hello = One\n{}", next.trim_start_matches('\n'))
+        );
+        let bundle = L10nBundle::new("en", ftl).unwrap();
+        assert_eq!(bundle.msg("hello", None).unwrap(), "One");
+    }
+}
+
+#[test]
+fn a_repeated_attribute_is_a_duplicate() {
+    let ftl = "hello = One\n    .tip = A\n    .tip = B\n";
+    let error = LangBundle::from_ftl(ftl, "a.ftl", "en", true).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("a.ftl:3: message 'hello' is defined twice, first at line 2"),
+        "{error}"
+    );
+    let allowed = LangBundle::from_ftl(ftl, "a.ftl", "en", false).unwrap();
+    assert_eq!(allowed.messages.len(), 2);
+    assert_eq!(allowed.ftl, ftl);
+}
+
+#[test]
 fn a_deny_failure_message_does_not_mention_strict_mode() {
     let err = build_at(
         "deny-msg",
