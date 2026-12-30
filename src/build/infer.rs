@@ -10,11 +10,12 @@
 //!
 //! the accessor of `welcome` has to take `$name` too, typed as in `greeting`.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::build::r#gen::param_name;
 use crate::build::typed::{Id, Message, RefKind, Step, VarType, Variable};
-use crate::contract::split_reference;
+use crate::contract::{RefGraph, Resolver, split_reference};
 
 /// Messages by `(message, attribute)`.
 pub(crate) type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
@@ -29,72 +30,72 @@ pub(crate) fn index(messages: &[Message]) -> ById<'_> {
     by_id
 }
 
-/// A message that is formatted with the arguments of one that references it.
-struct Source<'b> {
-    message: &'b Message,
-    /// Whether its text is discarded: a positional argument of a term is
-    /// resolved, but never used. Its variables still have to be passed.
-    discarded: bool,
+/// The patterns of one locale, for the [`Resolver`]: collected while parsing,
+/// so following them needs no second parse.
+pub(crate) struct Patterns<'b> {
+    messages: &'b [Message],
+    pub(crate) by_id: ById<'b>,
+    /// See [`LangBundle::term_steps`](crate::build::LangBundle).
+    term_steps: &'b HashMap<String, Vec<Step>>,
+}
+
+impl<'b> Patterns<'b> {
+    pub(crate) fn new(messages: &'b [Message], term_steps: &'b HashMap<String, Vec<Step>>) -> Self {
+        Self {
+            messages,
+            by_id: index(messages),
+            term_steps,
+        }
+    }
+}
+
+impl RefGraph for Patterns<'_> {
+    fn message_steps(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>> {
+        let m = self.by_id.get(&(message, attribute))?;
+        Some(Cow::Borrowed(m.steps.as_slice()))
+    }
+
+    fn message_exists(&self, message: &str) -> bool {
+        // Only asked when a reference doesn't resolve, so a scan is fine.
+        self.messages.iter().any(|m| m.id.message == message)
+    }
+
+    fn term_steps(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>> {
+        let steps = match attribute {
+            Some(a) => self.term_steps.get(&format!("{name}.{a}"))?,
+            None => self.term_steps.get(name)?,
+        };
+        Some(Cow::Borrowed(steps.as_slice()))
+    }
 }
 
 /// The messages `msg` references, directly or through other messages, in
 /// reference order and without `msg` itself. References that don't resolve are
 /// left out, as are those made inside a term, which has its own arguments; the
-/// [`Resolver`](crate::contract::Resolver) checks both.
-fn sources<'b>(msg: &'b Message, by_id: &ById<'b>) -> Vec<Source<'b>> {
-    fn visit<'b>(steps: &[Step], discarded: bool, by_id: &ById<'b>, found: &mut Vec<Source<'b>>) {
-        for step in steps {
-            match step {
-                Step::Message(reference) => {
-                    let Some(&message) = by_id.get(&split_reference(reference)) else {
-                        continue;
-                    };
-                    match found.iter_mut().find(|s| s.message.id == message.id) {
-                        // Now it's used too, and so is what it references.
-                        Some(known) if known.discarded && !discarded => known.discarded = false,
-                        Some(_) => continue,
-                        None => found.push(Source { message, discarded }),
-                    }
-                    visit(&message.steps, discarded, by_id, found);
-                }
-                Step::Term {
-                    positional, named, ..
-                } => {
-                    visit(positional, true, by_id, found);
-                    for (_, argument) in named {
-                        visit(argument, discarded, by_id, found);
-                    }
-                }
-                Step::Function {
-                    positional, named, ..
-                } => {
-                    visit(positional, discarded, by_id, found);
-                    visit(named, discarded, by_id, found);
-                }
-                Step::Select { selector, variants } => {
-                    visit(selector, discarded, by_id, found);
-                    for variant in variants {
-                        visit(variant, discarded, by_id, found);
-                    }
-                }
-                Step::Variable { .. } | Step::Text => {}
+/// [`Resolver`] checks both.
+pub(crate) fn referenced_messages<'b>(msg: &'b Message, by_id: &ById<'b>) -> Vec<&'b Message> {
+    fn visit<'b>(
+        msg: &'b Message,
+        by_id: &ById<'b>,
+        seen: &mut HashSet<&'b Id>,
+        found: &mut Vec<&'b Message>,
+    ) {
+        for r in msg
+            .pattern_refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Message)
+        {
+            if let Some(&target) = by_id.get(&split_reference(&r.name))
+                && seen.insert(&target.id)
+            {
+                found.push(target);
+                visit(target, by_id, seen, found);
             }
         }
     }
-    // `msg` is there from the start, so a cycle doesn't add it.
-    let mut found = vec![Source {
-        message: msg,
-        discarded: false,
-    }];
-    visit(&msg.steps, false, by_id, &mut found);
-    found.remove(0);
+    let mut found = Vec::new();
+    visit(msg, by_id, &mut HashSet::from([&msg.id]), &mut found);
     found
-}
-
-/// The messages in [`sources`].
-pub(crate) fn referenced_messages<'b>(msg: &'b Message, by_id: &ById<'b>) -> Vec<&'b Message> {
-    let found = sources(msg, by_id);
-    found.into_iter().map(|source| source.message).collect()
 }
 
 /// Append to each message's variables the ones that only the messages it
@@ -104,7 +105,10 @@ pub(crate) fn referenced_messages<'b>(msg: &'b Message, by_id: &ById<'b>) -> Vec
 /// Returns, by message, a description of each inferred variable that can't be
 /// one argument: the referenced messages disagree on its type, one of them has
 /// it as an `(Element)` gap, or its parameter name is already taken.
-pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<String>> {
+pub(crate) fn infer_arguments(
+    messages: &mut [Message],
+    term_steps: &HashMap<String, Vec<Step>>,
+) -> HashMap<Id, Vec<String>> {
     let mut conflicts: HashMap<Id, Vec<String>> = HashMap::new();
     let mut inferred: Vec<(usize, Vec<Variable>)> = Vec::new();
 
@@ -114,18 +118,30 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
         return conflicts;
     }
 
-    let by_id = index(messages);
+    let patterns = Patterns::new(messages, term_steps);
+    let by_id = &patterns.by_id;
+    let mut resolver = Resolver::new(&patterns);
     for (idx, msg) in messages.iter().enumerate().filter(|(_, m)| references(m)) {
         // Only the first definition of a duplicated key is generated.
         if !std::ptr::eq(by_id[&msg.id.key()], msg) {
             continue;
         }
-        let sources = sources(msg, &by_id);
+        let sources = referenced_messages(msg, by_id);
+        // Text that is only passed to a term which ignores it is discarded. Its
+        // variables have to be passed, but can't be misused.
+        let uses = resolver.uses(&msg.id.message, msg.id.attribute.as_deref(), &msg.steps);
+        let is_used = |source: &Message, name: &str| {
+            uses.iter().any(|u| {
+                u.used.is_some()
+                    && u.variable == name
+                    && split_reference(&u.owner) == source.id.key()
+            })
+        };
         let mut clashes = Vec::new();
         // Each inferred variable, with the source that decided its type.
-        let mut vars: Vec<(&Variable, &Source)> = Vec::new();
-        for source in &sources {
-            for var in &source.message.variables {
+        let mut vars: Vec<(&Variable, &Message)> = Vec::new();
+        for &source in &sources {
+            for var in &source.variables {
                 // Covers its `(Element)` variables too: they are gaps, never
                 // passed, so they can't double as arguments.
                 if msg.uses_variable(&var.id) {
@@ -136,21 +152,21 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
                     continue;
                 };
                 let (known_var, decided_by) = *known;
-                // A discarded use doesn't need a type.
-                if source.discarded || var.typ == VarType::Any {
-                    if decided_by.discarded && !source.discarded {
-                        *known = (var, source);
-                    }
-                } else if decided_by.discarded || known_var.typ == VarType::Any {
+                let was_used = is_used(decided_by, &var.id);
+                if !is_used(source, &var.id) {
+                    continue;
+                } else if !was_used || known_var.typ == VarType::Any {
                     *known = (var, source);
+                } else if var.typ == VarType::Any {
+                    continue;
                 } else if var.typ != known_var.typ {
                     clashes.push(format!(
                         "${} is ({:?}) in {} but ({:?}) in {}",
                         var.id,
                         known_var.typ,
-                        decided_by.message.describe(),
+                        decided_by.describe(),
                         var.typ,
-                        source.message.describe(),
+                        source.describe(),
                     ));
                 }
             }
@@ -160,27 +176,28 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
             // Passing the variable would fill the gap with text.
             let gap = sources
                 .iter()
-                .find(|s| !s.discarded && s.message.has_gap(&var.id));
+                .find(|m| m.has_gap(&var.id) && is_used(m, &var.id));
             if let Some(gap) = gap {
                 clashes.push(format!(
                     "${} is (Element) in {} but an argument in {}",
                     var.id,
-                    gap.message.describe(),
-                    source.message.describe(),
+                    gap.describe(),
+                    source.describe(),
                 ));
             }
             // `$user-name` and `$user_name` are one Rust name.
             let name = param_name(var);
             let own = msg.variables.iter().map(|v| (v, msg));
-            let before = vars[..i].iter().map(|(v, source)| (*v, source.message));
-            let taken = own.chain(before).find(|(v, _)| param_name(v) == name);
+            let taken = own
+                .chain(vars[..i].iter().copied())
+                .find(|(v, _)| param_name(v) == name);
             if let Some((other, other_source)) = taken {
                 clashes.push(format!(
                     "${} in {} and ${} in {} both become the parameter `{name}`",
                     other.id,
                     other_source.describe(),
                     var.id,
-                    source.message.describe(),
+                    source.describe(),
                 ));
             }
         }

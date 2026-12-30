@@ -64,7 +64,7 @@ impl LangBundle {
         if !errors.is_empty() {
             return Err(BuildError::collapse(errors));
         }
-        let arg_conflicts = infer_arguments(&mut messages);
+        let arg_conflicts = infer_arguments(&mut messages, &term_steps);
         Ok(LangBundle {
             language_name: lang_name(&ast),
             language_id: lang.to_string(),
@@ -157,7 +157,7 @@ impl LangBundle {
 
         if errors.is_empty() {
             // Only now: a reference can point into another file.
-            bundle.arg_conflicts = infer_arguments(&mut bundle.messages);
+            bundle.arg_conflicts = infer_arguments(&mut bundle.messages, &bundle.term_steps);
             Ok(bundle)
         } else {
             Err(errors)

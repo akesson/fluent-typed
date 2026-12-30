@@ -475,6 +475,10 @@ fn plural_words_the_default_locale_uses_as_strings_are_strings() {
     };
     assert_eq!(few(&fr("few")), "peu");
     assert!(analyze(&[("en", en), ("fr", &fr("few"))]).0);
+    // Also where the default locale only references them.
+    let own = "label = x\nstatus = { $size ->\n    [few] peu\n   *[many] bcp\n}\n";
+    assert_eq!(few(own), "peu");
+    assert!(analyze(&[("en", en), ("fr", own)]).0);
     for key in ["one", "1"] {
         assert!(!analyze(&[("en", en), ("fr", &fr(key))]).0, "{key}");
     }
@@ -548,13 +552,16 @@ fn an_argument_passed_on_to_a_term_is_judged_by_what_the_term_does_with_it() {
 
 #[test]
 fn a_value_passed_on_is_accepted_exactly_when_it_works_as_text() {
-    // How `$n` gets into the value: alone, or with other text.
+    // How `$n` gets into the value: alone, or with other text. `-echo` shows
+    // what it's given and nothing else.
     let values = [
         "v = { $n }",
         "w = { $n }\nv = { w }",
         "v = the { $n }",
         "v = { \"a\" }{ $n }",
         "w = the { $n }\nv = { w }",
+        "w = { $n }\n-echo = { $y }\nv = { -echo(y: w) }",
+        "w = { $n }\n-echo = the { $y }\nv = { -echo(y: w) }",
     ];
     // What is done with the value: by a term, directly or through another
     // one, or by `NUMBER()`.
@@ -582,6 +589,18 @@ fn a_value_passed_on_is_accepted_exactly_when_it_works_as_text() {
         ));
         routes.push(format!(
             "-u = {body}\np = a {{ $x }}\n-t = {{ -u(x: p) }}\nstatus = {{ -t(x: v) }}\n"
+        ));
+    }
+    // A select on a term's attribute.
+    for (a, b) in [
+        ("male", "other"),
+        ("few", "many"),
+        ("1", "other"),
+        ("true", "false"),
+    ] {
+        let attribute = "-t = T\n    .a = { $x }\n";
+        routes.push(format!(
+            "{attribute}status = {{ -t.a(x: v) ->\n    [{a}] A\n   *[{b}] B\n}}\n"
         ));
     }
     routes.push("status = { NUMBER(v) }\n".to_string());
@@ -637,6 +656,7 @@ fn a_discarded_reference_does_not_decide_a_type() {
         "{ -label(b) } { a }",
         "{ a } { -label(b) }",
         "{ -label(c) } { a }",
+        "{ -label(x: b) } { a }",
     ] {
         let ftl = format!("{ftl}status = {status}\n");
         assert!(render(&ftl, "n", "x".into()).is_ok());
@@ -651,6 +671,28 @@ fn a_discarded_reference_does_not_decide_a_type() {
         let status = messages.iter().find(|m| m.id.message == "status").unwrap();
         assert_eq!(status.variables[0].typ, VarType::String);
     }
+}
+
+#[test]
+fn checking_takes_time_in_proportion_to_the_file() {
+    // Every level passes the next one to two terms, which each show it and
+    // select by it in their own way.
+    let levels = 90;
+    let mut ftl = String::from("status = { m0 }\n");
+    for i in 0..levels {
+        let term = |name: &str| {
+            format!("-{name}{i} = {{ $x }} {{ $x ->\n    [{name}{i}] 1\n   *[no] 2\n}}\n")
+        };
+        ftl.push_str(&format!("{}{}", term("a"), term("b")));
+        ftl.push_str(&format!(
+            "m{i} = {{ -a{i}(x: m{n}) }} {{ -b{i}(x: m{n}) }}\n",
+            n = i + 1
+        ));
+    }
+    ftl.push_str(&format!("m{levels} = {{ $on }}\n"));
+    let start = std::time::Instant::now();
+    assert!(!bool_is_accepted(&ftl));
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 /// `status` referencing `length` messages, each through the one before it.

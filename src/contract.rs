@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::rc::Rc;
 
 use fluent_syntax::{ast, parser};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -601,11 +602,16 @@ impl RefGraph for AstGraph<'_> {
 ///
 /// Used by [`validate_ftl`] and by the build, for every locale, so both hold
 /// translations to the same rules. Only entries reachable from the checked
-/// patterns are walked, so an unused, broken message or term doesn't count.
+/// patterns are followed, so an unused, broken message or term doesn't count.
 pub(crate) struct Resolver<'g, G: RefGraph> {
     graph: &'g G,
     violations: Vec<ContractViolation>,
     reported: FxHashSet<ContractViolation>,
+    /// The patterns being resolved, starting with the accessor's own.
+    stack: Vec<String>,
+    /// The patterns already followed, by whose arguments they saw at first.
+    /// Each is followed only once, whatever happens to its text.
+    followed: FxHashMap<(String, Sees), Rc<Findings>>,
 }
 
 /// A variable that fluent-bundle looks up in the accessor's arguments.
@@ -629,43 +635,114 @@ enum Sees {
     Either,
 }
 
-/// What happens to the text of the pattern being resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Output {
-    Shown,
-    Discarded,
-    /// It's an argument, used like this.
-    Argument {
-        uses: BTreeSet<Use>,
-        /// Whether it's the text of a single variable, with nothing around it.
-        is_variable: bool,
-    },
+/// A variable in a pattern.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Variable {
+    /// Whether it's an argument of the term being resolved, rather than of the
+    /// accessor.
+    of_term: bool,
+    /// See [`ArgumentUse::owner`].
+    owner: Rc<str>,
+    name: Rc<str>,
 }
 
-/// The state while following one accessor's pattern.
-struct Walk {
-    /// The patterns being resolved, for cycle detection.
-    stack: Vec<String>,
-    /// The most patterns that were being resolved at once.
-    deepest: usize,
-    /// The patterns already followed, by what they saw to begin with and what
-    /// happened to their text.
-    followed: FxHashMap<(String, Sees, Output), Followed>,
-    output: Output,
-    /// Every use of the accessor's arguments.
-    uses: Vec<ArgumentUse>,
-    /// How the term being resolved uses its own arguments.
-    term_uses: BTreeSet<(String, Use)>,
-}
-
-/// What following a pattern found out.
-struct Followed {
+/// What following (a part of) a pattern found out, apart from what happens to
+/// its text. That's up to what references it.
+#[derive(Debug, Clone)]
+struct Findings {
+    /// What the variables are used for; `None` if the result is discarded.
+    uses: BTreeSet<(Variable, Option<Use>)>,
+    /// The variables whose value is in the text, and how it gets there.
+    shown: BTreeSet<(Variable, Route)>,
     /// Whose arguments are seen afterwards.
     sees: Sees,
-    /// How many patterns deep its references go.
+    /// How many patterns deep the references go.
     depth: usize,
-    /// Its part of [`Walk::term_uses`].
-    term_uses: BTreeSet<(String, Use)>,
+}
+
+impl Findings {
+    fn new(sees: Sees) -> Self {
+        Self {
+            uses: BTreeSet::new(),
+            shown: BTreeSet::new(),
+            sees,
+            depth: 0,
+        }
+    }
+
+    /// Add the uses in `other`, but not its text.
+    fn add_uses(&mut self, other: &Self) {
+        self.uses.extend(other.uses.iter().cloned());
+        self.depth = self.depth.max(other.depth);
+    }
+
+    /// Add `other`, whose text is part of this one's: all of it, or with other
+    /// text around it.
+    fn add(&mut self, other: &Self, is_all: bool) {
+        self.add_uses(other);
+        let at_least = if is_all { Route::Direct } else { Route::InText };
+        self.add_shown(other, at_least);
+    }
+
+    fn add_shown(&mut self, other: &Self, at_least: Route) {
+        let shown = other.shown.iter();
+        self.shown
+            .extend(shown.map(|(v, route)| (v.clone(), (*route).max(at_least))));
+    }
+
+    /// Add `other`, whose text is discarded: nothing in it matters, but its
+    /// variables are still looked up.
+    fn add_discarded(&mut self, other: &Self) {
+        let used = other.uses.iter().map(|(v, _)| v);
+        let shown = other.shown.iter().map(|(v, _)| v);
+        self.uses
+            .extend(used.chain(shown).map(|v| (v.clone(), None)));
+        self.depth = self.depth.max(other.depth);
+    }
+
+    /// Add `other`, whose text is used for `usage`, having come by `route`.
+    fn add_used(&mut self, other: &Self, usage: &Usage, route: Route) {
+        self.add_uses(other);
+        for (variable, by) in &other.shown {
+            let used = Use {
+                usage: usage.clone(),
+                route: route.max(*by).max(Route::AsText),
+            };
+            self.uses.insert((variable.clone(), Some(used)));
+        }
+    }
+
+    /// Add `argument`, passed to `term` as `parameter`. What happens to it is
+    /// what the term does with that.
+    fn add_argument(&mut self, argument: &Self, term: &Self, parameter: &str) {
+        let is_it = |v: &Variable| v.of_term && &*v.name == parameter;
+        let mut is_used = false;
+        for (_, used) in term.uses.iter().filter(|(v, _)| is_it(v)) {
+            if let Some(used) = used {
+                self.add_used(argument, &used.usage, used.route);
+                is_used = true;
+            }
+        }
+        for (_, route) in term.shown.iter().filter(|(v, _)| is_it(v)) {
+            self.add_uses(argument);
+            self.add_shown(argument, (*route).max(Route::AsText));
+            is_used = true;
+        }
+        if !is_used {
+            self.add_discarded(argument);
+        }
+    }
+
+    /// Without the arguments of the term that was resolved.
+    fn without_term_arguments(&self) -> Self {
+        let uses = self.uses.iter().filter(|(v, _)| !v.of_term);
+        let shown = self.shown.iter().filter(|(v, _)| !v.of_term);
+        Self {
+            uses: uses.cloned().collect(),
+            shown: shown.cloned().collect(),
+            ..*self
+        }
+    }
 }
 
 impl<'g, G: RefGraph> Resolver<'g, G> {
@@ -674,6 +751,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             graph,
             violations: Vec::new(),
             reported: FxHashSet::default(),
+            stack: Vec::new(),
+            followed: FxHashMap::default(),
         }
     }
 
@@ -685,8 +764,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     ///
     /// The pattern's own variables are not checked here; that's [`check_refs`].
     ///
-    /// Returns every use of the accessor's arguments, the pattern's own
-    /// included, for the build to compare with their types.
+    /// Returns [`Self::uses`], for the build to compare with the types.
     pub(crate) fn check(
         &mut self,
         message: &str,
@@ -696,16 +774,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         bool_vars: &[&str],
     ) -> Vec<ArgumentUse> {
         let accessor = render_reference(message, attribute);
-        let mut walk = Walk {
-            stack: vec![accessor.clone()],
-            deepest: 1,
-            followed: FxHashMap::default(),
-            output: Output::Shown,
-            uses: Vec::new(),
-            term_uses: BTreeSet::new(),
-        };
-        self.follow(steps, &accessor, Sees::Accessor, &mut walk);
-        for used in walk.uses.iter().filter(|u| u.owner != accessor) {
+        let uses = self.uses(message, attribute, steps);
+        for used in uses.iter().filter(|u| u.owner != accessor) {
             if !allowed.contains(&used.variable.as_str()) {
                 self.report(not_passed(used, &accessor));
             } else if bool_vars.contains(&used.variable.as_str())
@@ -715,7 +785,34 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 self.report(misused_bool(used, &how.usage));
             }
         }
-        walk.uses
+        uses
+    }
+
+    /// Every use of the accessor's arguments by the pattern of `message` (or
+    /// its `attribute`) and what it references.
+    pub(crate) fn uses(
+        &mut self,
+        message: &str,
+        attribute: Option<&str>,
+        steps: &[Step],
+    ) -> Vec<ArgumentUse> {
+        let accessor = render_reference(message, attribute);
+        self.stack = vec![accessor.clone()];
+        let found = self.follow(steps, &accessor.into(), Sees::Accessor);
+        let shown = found.shown.into_iter().map(|(variable, route)| {
+            let usage = Usage::Text;
+            (variable, Some(Use { usage, route }))
+        });
+        found
+            .uses
+            .into_iter()
+            .chain(shown)
+            .map(|(variable, used)| ArgumentUse {
+                owner: variable.owner.to_string(),
+                variable: variable.name.to_string(),
+                used,
+            })
+            .collect()
     }
 
     pub(crate) fn into_violations(self) -> Vec<ContractViolation> {
@@ -728,157 +825,143 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         }
     }
 
-    /// Follow the `steps` of `owner`'s pattern like fluent-bundle does. `sees`
-    /// is whose arguments it sees at first; returns whose are seen afterwards.
-    fn follow(&mut self, steps: &[Step], owner: &str, mut sees: Sees, walk: &mut Walk) -> Sees {
+    /// Follow the `steps` of `owner`'s pattern like fluent-bundle does, where
+    /// it `sees` those arguments at first.
+    fn follow(&mut self, steps: &[Step], owner: &Rc<str>, sees: Sees) -> Findings {
+        let mut found = Findings::new(sees);
         for step in steps {
-            sees = match step {
-                Step::Variable { name, usage } => {
-                    variable(name, usage, owner, sees, walk);
-                    sees
-                }
-                Step::Text => sees,
-                Step::Function {
-                    name,
-                    positional,
-                    named,
-                } => {
-                    if !KNOWN_FUNCTIONS.contains(&name.as_str()) {
-                        self.report(ContractViolation::UnknownFunction {
-                            function: name.clone(),
-                            referenced_from: owner.to_string(),
-                        });
-                    }
-                    for (i, argument) in positional.iter().enumerate() {
-                        // `NUMBER()` only uses its first argument.
-                        let output = match (name.as_str(), i) {
-                            ("NUMBER", 0) => self.argument(
-                                std::slice::from_ref(argument),
-                                BTreeSet::from([Use {
-                                    usage: Usage::Number,
-                                    route: Route::Direct,
-                                }]),
-                            ),
-                            ("NUMBER", _) => Output::Discarded,
-                            _ => Output::Shown,
-                        };
-                        let argument = std::slice::from_ref(argument);
-                        sees = self.follow_into(output, argument, owner, sees, walk);
-                    }
-                    self.follow(named, owner, sees, walk)
-                }
-                Step::Message(name) => self.message(name, owner, sees, walk),
-                Step::Term {
-                    name,
-                    positional,
-                    named,
-                    ..
-                } => {
-                    sees = self.follow_into(Output::Discarded, positional, owner, sees, walk);
-                    let uses = self.term(name, owner, walk);
-                    for (parameter, argument) in named {
-                        let uses = uses
-                            .iter()
-                            .filter(|(name, _)| name == parameter)
-                            .map(|(_, used)| used.clone())
-                            .collect();
-                        let output = self.argument(argument, uses);
-                        sees = self.follow_into(output, argument, owner, sees, walk);
-                    }
-                    // This is where fluent-bundle forgets a term's arguments.
-                    Sees::Accessor
-                }
-                Step::Select { selector, variants } => {
-                    let before = self.follow(selector, owner, sees, walk);
-                    // Only one variant is resolved, so a term in one doesn't
-                    // affect the others.
-                    variants
-                        .iter()
-                        .map(|variant| self.follow(variant, owner, before, walk))
-                        .reduce(|a, b| if a == b { a } else { Sees::Either })
-                        .unwrap_or(before)
-                }
-            };
+            let part = self.step(step, owner, found.sees);
+            found.sees = part.sees;
+            found.add(&part, steps.len() == 1);
         }
-        sees
+        found
     }
 
-    /// [`Self::follow`] steps whose text becomes `output`.
-    fn follow_into(
-        &mut self,
-        output: Output,
-        steps: &[Step],
-        owner: &str,
-        sees: Sees,
-        walk: &mut Walk,
-    ) -> Sees {
-        // Nothing in a discarded text matters.
-        if walk.output == Output::Discarded {
-            return self.follow(steps, owner, sees, walk);
-        }
-        let outer = std::mem::replace(&mut walk.output, output);
-        let sees = self.follow(steps, owner, sees, walk);
-        walk.output = outer;
-        sees
-    }
-
-    /// What happens to the text of an argument that is used like `uses`.
-    fn argument(&self, steps: &[Step], uses: BTreeSet<Use>) -> Output {
-        if uses.is_empty() {
-            return Output::Discarded;
-        }
-        // Whether it's only a variable, possibly through messages.
-        let mut steps = Cow::Borrowed(steps);
-        let mut is_variable = false;
-        for _ in 0..MAX_REFERENCE_DEPTH {
-            let next = match steps.as_ref() {
-                [Step::Message(reference)] => {
-                    let (id, attribute) = split_reference(reference);
-                    self.graph.message_steps(id, attribute)
+    fn step(&mut self, step: &Step, owner: &Rc<str>, sees: Sees) -> Findings {
+        let mut found = Findings::new(sees);
+        match step {
+            Step::Text => {}
+            Step::Variable { name, usage } => {
+                for of_term in [true, false] {
+                    if sees == if of_term { Sees::Accessor } else { Sees::Term } {
+                        continue;
+                    }
+                    let variable = Variable {
+                        of_term,
+                        owner: owner.clone(),
+                        name: name.as_str().into(),
+                    };
+                    let route = Route::Direct;
+                    if *usage == Usage::Text {
+                        found.shown.insert((variable, route));
+                    } else {
+                        let usage = usage.clone();
+                        found.uses.insert((variable, Some(Use { usage, route })));
+                    }
                 }
-                [Step::Variable { .. }] => {
-                    is_variable = true;
-                    None
+            }
+            Step::Message(name) => {
+                let message = self.message(name, owner, sees);
+                found.add(&message, true);
+                found.sees = message.sees;
+            }
+            Step::Function {
+                name,
+                positional,
+                named,
+            } => {
+                if !KNOWN_FUNCTIONS.contains(&name.as_str()) {
+                    self.report(ContractViolation::UnknownFunction {
+                        function: name.clone(),
+                        referenced_from: owner.to_string(),
+                    });
                 }
-                _ => None,
-            };
-            match next {
-                Some(next) => steps = next,
-                None => break,
+                for (i, argument) in positional.iter().enumerate() {
+                    let argument = self.step(argument, owner, found.sees);
+                    found.sees = argument.sees;
+                    // `NUMBER()` only uses its first argument.
+                    match (name.as_str(), i) {
+                        ("NUMBER", 0) => found.add_used(&argument, &Usage::Number, Route::AsText),
+                        ("NUMBER", _) => found.add_discarded(&argument),
+                        _ => found.add(&argument, false),
+                    }
+                }
+                let named = self.follow(named, owner, found.sees);
+                found.sees = named.sees;
+                found.add(&named, false);
+            }
+            Step::Term {
+                name,
+                positional,
+                named,
+                ..
+            } => {
+                let discarded = self.follow(positional, owner, sees);
+                found.add_discarded(&discarded);
+                let term = self.term(name, owner);
+                found.add(&term.without_term_arguments(), true);
+                let mut sees = discarded.sees;
+                for (parameter, argument) in named {
+                    let argument = self.follow(argument, owner, sees);
+                    sees = argument.sees;
+                    found.add_argument(&argument, &term, parameter);
+                }
+                // This is where fluent-bundle forgets a term's arguments.
+                found.sees = Sees::Accessor;
+            }
+            Step::Select {
+                usage,
+                selector,
+                variants,
+            } => {
+                let selector = self.follow(selector, owner, sees);
+                found.add_used(&selector, usage, Route::AsText);
+                found.sees = selector.sees;
+                // Only one variant is resolved, so a term in one doesn't
+                // affect the others.
+                for (i, variant) in variants.iter().enumerate() {
+                    let variant = self.follow(variant, owner, selector.sees);
+                    found.add(&variant, true);
+                    if i == 0 {
+                        found.sees = variant.sees;
+                    } else if found.sees != variant.sees {
+                        found.sees = Sees::Either;
+                    }
+                }
             }
         }
-        Output::Argument { uses, is_variable }
+        found
     }
 
-    fn term(&mut self, reference: &str, owner: &str, walk: &mut Walk) -> BTreeSet<(String, Use)> {
+    fn term(&mut self, reference: &str, owner: &str) -> Rc<Findings> {
         let (name, attribute) = split_reference(reference);
         let graph = self.graph;
         let key = format!("-{reference}");
-        let outer = std::mem::take(&mut walk.term_uses);
-        match graph.term_steps(name, attribute) {
-            Some(steps) => {
-                self.enter(key, &steps, Sees::Term, walk);
-            }
-            None if attribute.is_some() && graph.term_steps(name, None).is_some() => {
-                self.report(ContractViolation::UnknownTermAttribute {
+        if let Some(steps) = graph.term_steps(name, attribute) {
+            return self.enter(key, &steps, Sees::Term);
+        }
+        self.report(
+            if attribute.is_some() && graph.term_steps(name, None).is_some() {
+                ContractViolation::UnknownTermAttribute {
                     reference: key,
                     referenced_from: owner.to_string(),
-                });
-            }
-            None => self.report(ContractViolation::UnknownTerm {
-                term: name.to_string(),
-                referenced_from: owner.to_string(),
-            }),
-        }
-        std::mem::replace(&mut walk.term_uses, outer)
+                }
+            } else {
+                ContractViolation::UnknownTerm {
+                    term: name.to_string(),
+                    referenced_from: owner.to_string(),
+                }
+            },
+        );
+        Rc::new(Findings::new(Sees::Term))
     }
 
     /// A referenced message sees what the pattern that references it sees.
-    fn message(&mut self, reference: &str, owner: &str, sees: Sees, walk: &mut Walk) -> Sees {
+    fn message(&mut self, reference: &str, owner: &str, sees: Sees) -> Rc<Findings> {
         let (id, attribute) = split_reference(reference);
         let graph = self.graph;
         if let Some(steps) = graph.message_steps(id, attribute) {
-            return self.enter(reference.to_string(), &steps, sees, walk);
+            return self.enter(reference.to_string(), &steps, sees);
         }
         self.report(if attribute.is_none() && graph.message_exists(id) {
             ContractViolation::ReferencedMessageHasNoValue {
@@ -891,87 +974,37 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 referenced_from: owner.to_string(),
             }
         });
-        sees
+        Rc::new(Findings::new(sees))
     }
 
     /// Follow the pattern `key`, unless that was done before, would close a
-    /// reference cycle or goes too deep; the last two are reported. Returns
-    /// what is seen afterwards.
-    fn enter(&mut self, key: String, steps: &[Step], sees: Sees, walk: &mut Walk) -> Sees {
-        if let Some(start) = walk.stack.iter().position(|k| *k == key) {
-            let mut cycle = walk.stack[start..].to_vec();
+    /// reference cycle or goes too deep; the last two are reported.
+    fn enter(&mut self, key: String, steps: &[Step], sees: Sees) -> Rc<Findings> {
+        if let Some(start) = self.stack.iter().position(|k| *k == key) {
+            let mut cycle = self.stack[start..].to_vec();
             cycle.push(key);
             self.report(ContractViolation::CyclicReference { cycle });
-            return sees;
+            return Rc::new(Findings::new(sees));
         }
-        let level = walk.stack.len();
-        let state = (key, sees, walk.output.clone());
-        let known_depth = walk.followed.get(&state).map_or(0, |f| f.depth);
-        if level + known_depth > MAX_REFERENCE_DEPTH {
+        let level = self.stack.len();
+        let state = (key, sees);
+        let known = self.followed.get(&state).cloned();
+        if level + known.as_ref().map_or(0, |f| f.depth - 1) > MAX_REFERENCE_DEPTH {
             self.report(ContractViolation::ReferencesTooDeep {
-                message: walk.stack[0].clone(),
+                message: self.stack[0].clone(),
             });
-            return sees;
+            return Rc::new(Findings::new(sees));
         }
-        if !walk.followed.contains_key(&state) {
-            let outer_deepest = std::mem::replace(&mut walk.deepest, level);
-            let outer_uses = std::mem::take(&mut walk.term_uses);
-            walk.stack.push(state.0.clone());
-            let sees = self.follow(steps, &state.0, sees, walk);
-            walk.stack.pop();
-            let found = Followed {
-                sees,
-                depth: walk.deepest - level,
-                term_uses: std::mem::replace(&mut walk.term_uses, outer_uses),
-            };
-            walk.deepest = outer_deepest;
-            walk.followed.insert(state.clone(), found);
+        if let Some(known) = known {
+            return known;
         }
-        let found = &walk.followed[&state];
-        walk.deepest = walk.deepest.max(level + found.depth);
-        walk.term_uses.extend(found.term_uses.iter().cloned());
-        found.sees
-    }
-}
-
-/// Record that `owner` uses the variable `name`, where it `sees` those
-/// arguments.
-fn variable(name: &str, usage: &Usage, owner: &str, sees: Sees, walk: &mut Walk) {
-    let direct = Use {
-        usage: usage.clone(),
-        route: Route::Direct,
-    };
-    let uses: Vec<Use> = match &walk.output {
-        Output::Discarded => vec![],
-        // The value becomes the argument, so what is done with that counts.
-        Output::Argument { uses, is_variable } if *usage == Usage::Text => uses
-            .iter()
-            .map(|used| Use {
-                usage: used.usage.clone(),
-                route: match is_variable {
-                    true => used.route.max(Route::AsText),
-                    false => Route::InText,
-                },
-            })
-            .collect(),
-        Output::Shown | Output::Argument { .. } => vec![direct],
-    };
-    if sees != Sees::Term {
-        let mut push = |used| {
-            walk.uses.push(ArgumentUse {
-                owner: owner.to_string(),
-                variable: name.to_string(),
-                used,
-            });
-        };
-        if uses.is_empty() {
-            push(None);
-        }
-        uses.iter().cloned().for_each(|used| push(Some(used)));
-    }
-    if sees != Sees::Accessor {
-        let uses = uses.into_iter().map(|used| (name.to_string(), used));
-        walk.term_uses.extend(uses);
+        self.stack.push(state.0.clone());
+        let mut found = self.follow(steps, &state.0.as_str().into(), sees);
+        self.stack.pop();
+        found.depth += 1;
+        let found = Rc::new(found);
+        self.followed.insert(state, found.clone());
+        found
     }
 }
 

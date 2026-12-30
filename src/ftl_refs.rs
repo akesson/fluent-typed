@@ -83,6 +83,8 @@ pub enum Step {
     },
     /// The selector, then *one* of the variants.
     Select {
+        /// How the selector's text is used: [`Usage::Selector`].
+        usage: Usage,
         selector: Vec<Step>,
         variants: Vec<Vec<Step>>,
     },
@@ -108,10 +110,10 @@ pub enum Usage {
 pub enum Route {
     /// As the variable itself.
     Direct,
-    /// Through a message, as in `-t(x: m)` with `m = { $n }`, which makes even a
-    /// number a string.
+    /// As the text of a message or term, as in `-t(x: m)` with `m = { $n }`,
+    /// which makes even a number a string.
     AsText,
-    /// Through a message that has more in it, as in `m = the { $n }`.
+    /// With other text around it, as in `m = the { $n }`.
     InText,
 }
 
@@ -171,7 +173,9 @@ pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
                 Step::Message(name) => (name, RefKind::Message),
                 Step::Function { name, .. } => (name, RefKind::Function),
                 Step::Text => continue,
-                Step::Select { selector, variants } => {
+                Step::Select {
+                    selector, variants, ..
+                } => {
                     visit(selector, refs, selectors);
                     for variant in variants {
                         visit(variant, refs, selectors);
@@ -220,25 +224,27 @@ fn expression_steps(expression: &ast::Expression<&str>, steps: &mut Vec<Step>) {
     match expression {
         ast::Expression::Inline(inline) => inline_steps(inline, Usage::Text, steps),
         ast::Expression::Select { selector, variants } => {
+            let usage = Usage::Selector {
+                keys: variants
+                    .iter()
+                    .map(|variant| match variant.key {
+                        ast::VariantKey::Identifier { name } => name.to_owned(),
+                        ast::VariantKey::NumberLiteral { value } => value.to_owned(),
+                    })
+                    .collect(),
+                // The parser guarantees that there is one.
+                default: variants.iter().position(|v| v.default).unwrap_or(0),
+            };
             let mut selector_steps = Vec::new();
             match selector_variable(selector) {
                 Some(variable) => selector_steps.push(Step::Variable {
                     name: variable.to_owned(),
-                    usage: Usage::Selector {
-                        keys: variants
-                            .iter()
-                            .map(|variant| match variant.key {
-                                ast::VariantKey::Identifier { name } => name.to_owned(),
-                                ast::VariantKey::NumberLiteral { value } => value.to_owned(),
-                            })
-                            .collect(),
-                        // The parser guarantees that there is one.
-                        default: variants.iter().position(|v| v.default).unwrap_or(0),
-                    },
+                    usage: usage.clone(),
                 }),
                 None => inline_steps(selector, Usage::Text, &mut selector_steps),
             }
             steps.push(Step::Select {
+                usage,
                 selector: selector_steps,
                 variants: variants.iter().map(|v| find_steps(&v.value)).collect(),
             });
