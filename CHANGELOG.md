@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- An accessor takes the arguments of the messages its message references (#55).
+  With `greeting = Hello, { $name }!` and `welcome = { greeting } Welcome back.`,
+  `msg_welcome("Ada")` is generated, with `name` typed as in `greeting`; it used
+  to be skipped with a warning. Existing signatures don't change: a message's own
+  variables keep their type and come first. If the referenced messages' variables
+  can't be combined (different types, an `(Element)` in one of them, or names such
+  as `$user-name` and `$user_name` that become the same parameter), the message is
+  skipped with a warning naming both. Every locale is checked: a translation that needs another type for one
+  of these arguments, such as `NUMBER($name)` for a `(String)`, skips it too.
+
+### Fixed
+- A `(Bool)` argument used outside a `[true]`/`[false]` selector in a
+  *referenced* message, or in a term after a nested term, rendered as the text
+  `true` or `false`; a referenced selector that doesn't tell the values apart
+  (neither key, or only one and on the default variant, as in
+  `[on] … *[false] …`) always picked its default. The build now skips the accessor with a warning, and `new_external` /
+  `validate_ftl` reject the file, as they already did for the accessor's own
+  message.
+- In a term, a variable in one select variant was treated as following a nested
+  term in another variant, so a working message could be skipped or rejected.
+- A message referenced from a term after a nested term (`-t = { -n } { m }`) sees
+  the accessor's arguments. If it used a variable the accessor doesn't pass, the
+  accessor panicked; this is now caught like any other reference.
+- The same panic when the nested term is inside a referenced message, as in
+  `m = { -n }`, `-t = { m } { $x }` (#57). The build now skips the accessor with a
+  warning, and `new_external` / `validate_ftl` reject the file.
+- A file with a chain of thousands of references made `validate_ftl` overflow the
+  stack and abort. References deeper than 100 levels, which never format, are now
+  rejected (`ContractViolation::ReferencesTooComplex`).
+
 ## 0.10.1
 
 ### Upgrading from 0.10.0

@@ -5,13 +5,16 @@ use std::fmt::Display;
 
 use crate::build::r#gen::StrExt;
 
-pub use crate::ftl_refs::{Ref, RefKind, Selector, find_refs_and_selectors};
+pub use crate::ftl_refs::{Ref, RefKind, Selector, Step, find_steps, refs_and_selectors};
+pub use parse_ast::{is_number_key, is_plural_category};
 pub use type_in_comment::{Annotation, annotation};
 
 #[derive(Debug)]
 pub struct Message {
     pub id: Id,
     pub comment: Vec<String>,
+    /// The accessor's arguments: the pattern's own variables, then the ones
+    /// inferred from the messages it references (see `infer_arguments`).
     pub variables: Vec<Variable>,
     /// The `(Element)`-annotated split points, in the order they appear in the
     /// message pattern. Empty for ordinary (non-structured) messages.
@@ -23,6 +26,9 @@ pub struct Message {
     /// Direct variable selectors and their variant keys, used to validate
     /// Boolean selector contracts across locales.
     pub selectors: Vec<Selector>,
+    /// The steps in resolving the pattern, which `pattern_refs` and `selectors`
+    /// are taken from.
+    pub steps: Vec<Step>,
     /// The `.ftl` file this message was parsed from (for diagnostics).
     pub file: String,
     /// The 1-based line of the message (or attribute) id.
@@ -33,10 +39,38 @@ pub struct Message {
     pub comment_line: usize,
 }
 
+impl Message {
+    /// Whether the pattern itself uses `$name`, as opposed to only a message
+    /// it references.
+    pub fn uses_variable(&self, name: &str) -> bool {
+        self.pattern_refs
+            .iter()
+            .any(|r| r.kind == RefKind::Variable && r.name == name)
+    }
+
+    /// Whether `$name` is an `(Element)` gap in the pattern.
+    pub fn has_gap(&self, name: &str) -> bool {
+        self.elements
+            .iter()
+            .any(|e| e.kind == ElementKind::Variable && e.name == name)
+    }
+
+    /// The message's id and location, for diagnostics.
+    pub fn describe(&self) -> String {
+        format!("{} ({})", self.id, self.location())
+    }
+
+    /// Where the message is defined, as `file:line`.
+    pub fn location(&self) -> String {
+        format!("{}:{}", self.file, self.line)
+    }
+}
+
 /// Equality compares the *semantic* shape of a message — its id, comment,
 /// variables, elements and pattern references — and deliberately ignores the
 /// source-location fields (`file`, `line`, `comment_line`), which are diagnostic
-/// metadata rather than identity.
+/// metadata rather than identity, and `steps`, whose content the references and
+/// selectors repeat.
 impl PartialEq for Message {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -81,6 +115,11 @@ impl Id {
         }
     }
 
+    /// The id as a borrowed `(message, attribute)`, for lookups.
+    pub fn key(&self) -> (&str, Option<&str>) {
+        (self.message.as_str(), self.attribute.as_deref())
+    }
+
     pub fn func_name(&self) -> String {
         let atr = self
             .attribute
@@ -91,7 +130,7 @@ impl Id {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Variable {
     pub id: String,
     pub typ: VarType,

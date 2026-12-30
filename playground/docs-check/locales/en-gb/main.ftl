@@ -25,3 +25,6 @@ greeting-for = Hi { $who }
 # -privacy-link (Element) - Link text the app wraps in a link.
 notice = { $icon } You have { $count } unread, see { -privacy-link }.
 -privacy-link = our privacy policy
+
+salutation = Hello, { $user }!
+welcome-back = { salutation } It's been { NUMBER($days) } days.

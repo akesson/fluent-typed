@@ -969,3 +969,392 @@ fn an_unreadable_locales_folder_names_the_reason() {
     // The OS reason follows, e.g. "No such file or directory (os error 2)".
     assert!(message.len() > 70, "{message}");
 }
+
+// ----------------------------------------------------------------------------
+// Arguments inferred through message references.
+// ----------------------------------------------------------------------------
+
+/// A message's arguments as `name: Type`, in accessor order.
+fn arguments(bundle: &LangBundle, id: &str) -> Vec<String> {
+    let msg = bundle.messages.iter().find(|m| m.id == Id::new_msg(id));
+    msg.unwrap()
+        .variables
+        .iter()
+        .map(|v| format!("{}: {:?}", v.id, v.typ))
+        .collect()
+}
+
+#[test]
+fn a_reference_does_not_change_the_type_of_an_own_variable() {
+    // `mixed` was generated before inference existed; its signature must stay.
+    let en = bundle(
+        "# $name (String)\ngreeting = Hi { $name }\nmixed = { $name }: { greeting }\n",
+        "en.ftl",
+        "en",
+    );
+    assert_eq!(arguments(&en, "mixed"), ["name: Any"]);
+}
+
+#[test]
+fn a_concrete_type_wins_over_an_untyped_use() {
+    let en = bundle(
+        "a = { $n }\n# $n (Number)\nb = { $n }\nboth = { a } { b }\n",
+        "en.ftl",
+        "en",
+    );
+    assert_eq!(arguments(&en, "both"), ["n: Number"]);
+    assert!(en.arg_conflicts.is_empty(), "{:?}", en.arg_conflicts);
+}
+
+#[test]
+fn conflicting_referenced_types_drop_the_message() {
+    let langs = vec![bundle(
+        "# $n (String)\na = { $n }\n# $n (Number)\nb = { $n }\nboth = { a } { b }\n",
+        "en.ftl",
+        "en",
+    )];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("both")));
+    assert!(analyzed.common.contains(&Id::new_msg("a")));
+    assert_eq!(
+        analyzed.warnings,
+        [
+            "en.ftl:5: message 'both' is not generated — the messages it references can't \
+             share its arguments: $n is (String) in message 'a' (en.ftl:2) but (Number) in \
+             message 'b' (en.ftl:4)"
+        ],
+    );
+}
+
+#[test]
+fn an_inferred_signature_is_checked_in_every_locale() {
+    let en = "# $name (String)\ngreeting = Hi { $name }\nwelcome = { greeting } Welcome.\n";
+    // Using fewer arguments, or the argument directly, is fine.
+    for welcome in ["Bienvenue.", "Bienvenue { $name }.", "{ greeting } !"] {
+        let langs = vec![
+            bundle(en, "en.ftl", "en"),
+            bundle(
+                &format!("greeting = Salut {{ $name }}\nwelcome = {welcome}\n"),
+                "fr.ftl",
+                "fr",
+            ),
+        ];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(analyzed.warnings.is_empty(), "{:?}", analyzed.warnings);
+        assert!(analyzed.common.contains(&Id::new_msg("welcome")));
+    }
+    // The default locale decides the arguments: a translation can't add one.
+    let langs = vec![
+        bundle("other = Hi\nwelcome = Welcome\n", "en.ftl", "en"),
+        bundle("other = { $x }\nwelcome = { other }\n", "fr.ftl", "fr"),
+    ];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("welcome")));
+}
+
+#[test]
+fn an_element_variable_is_not_inferred() {
+    for ftl in [
+        // `$icon` is a gap in the referenced message...
+        "# $icon (Element)\nnotice = See { $icon }\ncaller = { notice }\n",
+        // ...or in the caller itself.
+        "help = Click { $icon }\n# $icon (Element)\ncaller = { $icon } { help }\n",
+    ] {
+        let langs = vec![bundle(ftl, "en.ftl", "en")];
+        assert!(arguments(&langs[0], "caller").is_empty());
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(!analyzed.common.contains(&Id::new_msg("caller")), "{ftl}");
+    }
+}
+
+#[test]
+fn reference_cycles_are_reported_not_followed() {
+    let langs = vec![bundle(
+        "a = { b } { $x }\nb = { a } { $y }\nself = { self }\n",
+        "en.ftl",
+        "en",
+    )];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(analyzed.common.is_empty(), "{:?}", analyzed.common);
+}
+
+#[test]
+fn a_bool_misused_in_a_referenced_message_drops_the_message() {
+    let en = "# $on (Bool)\nstate = { $on ->\n    [true] on\n   *[false] off\n}\n\
+              status = Feature is { state }\n";
+    let langs = vec![
+        bundle(en, "en.ftl", "en"),
+        bundle("state = { $on }\nstatus = { state }\n", "fr.ftl", "fr"),
+    ];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(analyzed.common.is_empty(), "{:?}", analyzed.common);
+    assert!(
+        analyzed.warnings.iter().any(|w| w.contains(
+            "message 'status' is not generated — the 'fr' translation would fail to format"
+        )),
+        "{:?}",
+        analyzed.warnings
+    );
+}
+
+#[test]
+fn an_untyped_inferred_argument_is_reported_where_it_is_used() {
+    let langs = vec![bundle(
+        "greeting = Hi { $name }\nwelcome = { greeting }\n",
+        "main.ftl",
+        "en",
+    )];
+    // Also when only `welcome` is generated.
+    for common in [
+        Analyzed::from(&langs, &langs[0]).common,
+        [Id::new_msg("welcome")].into(),
+    ] {
+        let untyped = lint::check(&langs, &langs[0], &common).untyped;
+        assert_eq!(untyped.len(), 1, "{untyped:?}");
+        assert!(
+            untyped[0].starts_with("main.ftl:1: variable $name in message 'greeting'"),
+            "{untyped:?}"
+        );
+    }
+}
+
+#[test]
+fn a_typed_use_of_an_untyped_inferred_argument_is_not_reported() {
+    // The term ignores `b`, so the untyped use in `a` decides the type.
+    let ftl = "# $n (Number)\nb = { $n }\na = { $n }\n-label = Files\n\
+               status = { -label(b) } { a }\n";
+    let untyped = lints_of(ftl).untyped;
+    assert_eq!(untyped.len(), 1, "{untyped:?}");
+    assert!(untyped[0].contains("message 'a'"), "{untyped:?}");
+}
+
+#[test]
+fn annotating_an_inferred_argument_on_the_caller_points_to_the_source() {
+    let lints = lints_of(
+        "# $name (String)\ngreeting = Hi { $name }\n\n# $name (String)\nwelcome = { greeting }\n",
+    );
+    assert_eq!(
+        lints.mistakes,
+        [
+            "main.ftl:4: comment annotates $name but message 'welcome' only uses it through a \
+             message it references — its type is read there, so annotate it there instead"
+        ],
+    );
+}
+
+#[test]
+fn arguments_are_inferred_across_files() {
+    let en = "target/test-lint/infer-across-files/en";
+    std::fs::create_dir_all(en).unwrap();
+    std::fs::write(format!("{en}/a.ftl"), "welcome = { greeting }\n").unwrap();
+    std::fs::write(
+        format!("{en}/b.ftl"),
+        "# $name (String)\ngreeting = Hi { $name }\n",
+    )
+    .unwrap();
+    let bundle = LangBundle::from_folder(std::path::Path::new(en), "en", true).unwrap();
+    assert_eq!(arguments(&bundle, "welcome"), ["name: String"]);
+}
+
+#[test]
+fn inferred_arguments_with_one_rust_name_drop_the_message_not_the_build() {
+    // Two inferred variables, and an inferred one against an own one.
+    for caller in ["{ a } { b }", "{ $user_name } { a }"] {
+        let ftl = format!("a = Hi {{ $user-name }}\nb = {{ $user_name }}\ncaller = {caller}\n");
+        let langs = vec![bundle(&ftl, "en.ftl", "en")];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(!analyzed.common.contains(&Id::new_msg("caller")));
+        assert_eq!(analyzed.warnings.len(), 1, "{:?}", analyzed.warnings);
+        assert!(
+            analyzed.warnings[0].contains("both become the parameter `user_name`"),
+            "{:?}",
+            analyzed.warnings
+        );
+        build_at("infer-param-clash", LintLevel::Warn, &ftl)
+            .expect("a clash between inferred arguments must not fail the build");
+    }
+}
+
+#[test]
+fn an_unused_duplicate_does_not_drop_the_first_definition() {
+    let ftl = "both = Hi\n# $n (String)\na = { $n }\n# $n (Number)\nb = { $n }\n\
+               both = { a } { b }\n";
+    let langs = vec![LangBundle::from_ftl(ftl, "en.ftl", "en", false).unwrap()];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(analyzed.common.contains(&Id::new_msg("both")));
+    assert!(analyzed.warnings.is_empty(), "{:?}", analyzed.warnings);
+}
+
+#[test]
+fn an_element_gap_is_not_filled_by_an_inferred_argument() {
+    for caller in ["{ notice } { help }", "{ help } { notice }"] {
+        let langs = vec![bundle(
+            &format!(
+                "# $icon (Element)\nnotice = See {{ $icon }}\nhelp = Click {{ $icon }}\n\
+                 caller = {caller}\n"
+            ),
+            "en.ftl",
+            "en",
+        )];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(!analyzed.common.contains(&Id::new_msg("caller")));
+        assert_eq!(
+            analyzed.warnings,
+            [
+                "en.ftl:4: message 'caller' is not generated — the messages it references \
+                 can't share its arguments: $icon is (Element) in message 'notice' (en.ftl:2) \
+                 but an argument in message 'help' (en.ftl:3)"
+            ],
+        );
+    }
+}
+
+#[test]
+fn an_element_gap_reached_through_a_term_is_not_filled() {
+    // After `-n`, `notice` sees the accessor's arguments.
+    let langs = vec![bundle(
+        "# $icon (Element)\nnotice = See { $icon }\nhelp = Click { $icon }\n-n = N\n\
+         -t = { -n } { notice }\nstatus = { help } { -t }\n",
+        "en.ftl",
+        "en",
+    )];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("status")));
+    assert_eq!(
+        analyzed.warnings,
+        [
+            "en.ftl:6: message 'status' is not generated — the 'en' translation can't use \
+             its arguments: $icon is (Element) in message 'notice' \
+             (en.ftl:2) but an argument of message 'status' (en.ftl:6)"
+        ],
+    );
+}
+
+#[test]
+fn a_translations_own_references_must_fit_the_inferred_arguments() {
+    let analyze = |en: &str, fr: &str| {
+        let langs = vec![bundle(en, "en.ftl", "en"), bundle(fr, "fr.ftl", "fr")];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        let generated = analyzed.common.contains(&Id::new_msg("status"));
+        (generated, analyzed.warnings)
+    };
+
+    // French also references `notice`, where `$icon` is a gap.
+    let (generated, warnings) = analyze(
+        "# $icon (Element)\nnotice = See { $icon }\nhelp = Click { $icon }\nstatus = { help }\n",
+        "notice = Voir { $icon }\nhelp = Cliquez { $icon }\nstatus = { help } { notice }\n",
+    );
+    assert!(!generated);
+    assert_eq!(
+        warnings,
+        [
+            "fr.ftl:3: message 'status' is not generated — the 'fr' translation can't use \
+             its arguments: $icon is (Element) in message 'notice' \
+             (en.ftl:2) but an argument of message 'status' (en.ftl:4)"
+        ],
+    );
+
+    // French also references `b`, which needs another type.
+    let types = |b: &str, status: &str| {
+        analyze(
+            &format!("# $n (String)\na = {{ $n }}\nb = {b}\nstatus = {status}\n"),
+            &format!("a = {{ $n }}\nb = {b}\nstatus = {{ a }} {{ b }}\n"),
+        )
+    };
+    let (generated, warnings) = types("{ NUMBER($n) }", "{ a }");
+    assert!(!generated);
+    assert!(
+        warnings[0].contains(
+            "$n is (Number) in message 'b' (en.ftl:3) but (String) in message 'status' (en.ftl:4)"
+        ),
+        "{warnings:?}"
+    );
+    // An untyped use fits any argument.
+    assert_eq!(types("{ $n }", "{ a }"), (true, vec![]));
+    // A message's own variable isn't checked: it was generated before
+    // inference existed.
+    assert_eq!(types("{ NUMBER($n) }", "{ $n }"), (true, vec![]));
+}
+
+#[test]
+fn a_helper_only_a_translation_has_must_fit_the_inferred_arguments() {
+    let langs = vec![
+        bundle(
+            "# $n (String)\na = { $n }\nstatus = { a }\n",
+            "en.ftl",
+            "en",
+        ),
+        bundle(
+            "a = { $n }\nextra = { NUMBER($n) }\nstatus = { extra }\n",
+            "fr.ftl",
+            "fr",
+        ),
+    ];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("status")));
+    assert!(
+        analyzed.warnings.contains(
+            &"fr.ftl:3: message 'status' is not generated — the 'fr' translation can't use \
+              its arguments: $n is used as a number in message \
+              'extra' (fr.ftl:2) but is (String) in message 'status' (en.ftl:3)"
+                .to_string()
+        ),
+        "{:?}",
+        analyzed.warnings
+    );
+}
+
+#[test]
+fn an_inferred_argument_is_accepted_exactly_when_every_translation_can_use_it() {
+    use crate::prelude::{FluentArgs, FluentValue, L10nBundle};
+
+    let render = |ftl: &str, n: FluentValue<'static>| {
+        let mut args = FluentArgs::new();
+        args.set("n", n);
+        L10nBundle::new_without_isolation("en", ftl)
+            .unwrap()
+            .msg("status", Some(args))
+            .unwrap()
+    };
+    let bodies = [
+        "{ $n }",
+        "{ NUMBER($n) }",
+        "{ $n ->\n    [one] one\n   *[other] other\n}",
+        "{ NUMBER($n) ->\n    [one] one\n   *[other] other\n}",
+        "{ $n ->\n    [1] one\n   *[many] other\n}",
+    ];
+    for typ in ["String", "Number"] {
+        for body in bodies {
+            // The translation's helper: missing in English, or untyped there,
+            // or the message English takes the argument from. Its comment, if
+            // any, doesn't count: only the default locale's do.
+            for (helper, in_english) in [("extra", ""), ("extra", "extra = { $n }\n"), ("a", "")] {
+                for comment in ["", "# $n (String)\n", "# $n (Number)\n"] {
+                    for route in [
+                        format!("status = {{ {helper} }}\n"),
+                        format!("status = {{ b }}\nb = {{ {helper} }}\n"),
+                        format!("status = {{ -t }}\n-n = N\n-t = {{ -n }} {{ {helper} }}\n"),
+                    ] {
+                        let en =
+                            format!("# $n ({typ})\na = {{ $n }}\nstatus = {{ a }}\n{in_english}");
+                        let fr = format!("{comment}{helper} = {body}\n{route}");
+                        // Rendered as a number is what the translator meant.
+                        let meant = render(&fr, 1.into());
+                        let shown = match typ {
+                            "String" => render(&fr, "1".into()),
+                            _ => meant.clone(),
+                        };
+                        let langs = vec![bundle(&en, "en.ftl", "en"), bundle(&fr, "fr.ftl", "fr")];
+                        let analyzed = Analyzed::from(&langs, &langs[0]);
+                        assert_eq!(
+                            analyzed.common.contains(&Id::new_msg("status")),
+                            shown == meant,
+                            "({typ}) shows {shown:?}, meant {meant:?}\n{en}\n{fr}\n{:?}",
+                            analyzed.warnings
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

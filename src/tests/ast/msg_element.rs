@@ -76,6 +76,7 @@ fn typed() {
                 variable: "provider".to_string(),
                 keys: vec!["google".to_string(), "other".to_string()],
             }],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

@@ -74,6 +74,7 @@ fn typed() {
                 kind: RefKind::Variable,
             }],
             selectors: vec![],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

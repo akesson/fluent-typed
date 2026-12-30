@@ -1,56 +1,25 @@
-use std::collections::{HashMap, HashSet};
-
-use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::build::LangBundle;
-use crate::build::typed::{ElementKind, Id, Message, Ref, RefKind, VarType};
-use crate::contract::{RefGraph, Resolver, render_elements};
-use crate::ftl_refs::{RefsIncompat, check_refs};
+use crate::build::infer::{ById, Patterns};
+use crate::build::typed::{
+    ElementKind, Id, Message, RefKind, VarType, is_number_key, is_plural_category,
+};
+use crate::contract::{ArgumentUse, Resolver, render_elements, split_reference};
+use crate::ftl_refs::{RefsIncompat, Route, Usage, Use, check_refs};
 
-/// A locale's messages by `(message, attribute)`, which is also how the
-/// reference check looks them up.
-type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
-
-fn key(id: &Id) -> (&str, Option<&str>) {
-    (id.message.as_str(), id.attribute.as_deref())
-}
-
-/// The build's [`RefGraph`] for one locale: the references collected while
-/// parsing, so the check needs no second parse.
-struct BuildGraph<'b> {
+/// One locale and its indexed patterns.
+struct Locale<'b> {
     lang: &'b LangBundle,
-    by_id: ById<'b>,
+    patterns: Patterns<'b>,
 }
 
-impl<'b> BuildGraph<'b> {
+impl<'b> Locale<'b> {
     fn new(lang: &'b LangBundle) -> Self {
-        let mut by_id: ById = HashMap::with_capacity(lang.messages.len());
-        for m in &lang.messages {
-            // Keep the first occurrence — significant when duplicate keys are
-            // allowed.
-            by_id.entry(key(&m.id)).or_insert(m);
+        Self {
+            lang,
+            patterns: Patterns::new(&lang.messages, &lang.term_steps),
         }
-        Self { lang, by_id }
-    }
-}
-
-impl RefGraph for BuildGraph<'_> {
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
-        let m = self.by_id.get(&(message, attribute))?;
-        Some(Cow::Borrowed(m.pattern_refs.as_slice()))
-    }
-
-    fn message_exists(&self, message: &str) -> bool {
-        // Only asked when a reference doesn't resolve, so a scan is fine.
-        self.lang.messages.iter().any(|m| m.id.message == message)
-    }
-
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
-        let refs = match attribute {
-            Some(a) => self.lang.term_refs.get(&format!("{name}.{a}"))?,
-            None => self.lang.term_refs.get(name)?,
-        };
-        Some(Cow::Borrowed(refs.as_slice()))
     }
 }
 
@@ -123,30 +92,35 @@ impl Analyzed {
         // Every locale with its messages indexed by id, so the per-message
         // checks below are hash lookups rather than linear scans — keeping the
         // whole analysis O(messages · locales).
-        let graphs: Vec<BuildGraph> = langs.iter().map(BuildGraph::new).collect();
-        let others: Vec<&BuildGraph> = graphs
+        let locales: Vec<Locale> = langs.iter().map(Locale::new).collect();
+        let others: Vec<&Locale> = locales
             .iter()
             .filter(|g| g.lang.language_id != default.language_id)
             .collect();
 
+        let default_patterns = Patterns::new(&default.messages, &default.term_steps);
         let mut common = HashSet::new();
         let mut warnings = Vec::new();
 
         for msg in &default.messages {
             let id = &msg.id;
+            // Only the first definition of a duplicated key is generated.
+            if !std::ptr::eq(default_patterns.by_id[&id.key()], msg) {
+                continue;
+            }
             let contract = Contract::of(msg);
             let mut missing_in: Vec<&str> = Vec::new();
             let mut compatible = true;
 
-            for graph in &others {
-                let lang = graph.lang.language_id.as_str();
-                let Some(translation) = graph.by_id.get(&key(id)) else {
+            for locale in &others {
+                let lang = locale.lang.language_id.as_str();
+                let Some(translation) = locale.patterns.by_id.get(&id.key()) else {
                     missing_in.push(lang);
                     continue;
                 };
                 if let Err(incompatibilities) = contract.check(translation) {
                     compatible = false;
-                    let at = format!("{}:{}", msg.file, msg.line);
+                    let at = msg.location();
                     for incompatibility in incompatibilities {
                         warnings.push(format!(
                             "{}:{}: {id} is not generated — the '{lang}' translation {}",
@@ -166,11 +140,25 @@ impl Analyzed {
                     missing_in.join(", "),
                 ));
             } else if compatible {
-                let unresolved = unresolved_references(msg, &graphs);
-                if unresolved.is_empty() {
+                let problems = match default.arg_conflicts.get(id) {
+                    Some(conflicts) => vec![format!(
+                        "{}: {id} is not generated — the messages it references \
+                         can't share its arguments: {}",
+                        msg.location(),
+                        conflicts.join("; "),
+                    )],
+                    None => unresolved_references(
+                        msg,
+                        &contract,
+                        &locales,
+                        &default_patterns,
+                        &default_patterns.by_id,
+                    ),
+                };
+                if problems.is_empty() {
                     common.insert(id.clone());
                 }
-                warnings.extend(unresolved);
+                warnings.extend(problems);
             }
         }
 
@@ -209,28 +197,62 @@ fn describe(incompatibility: &RefsIncompat, at: &str) -> String {
 
 /// Check, in every locale, that everything `msg`'s pattern references
 /// resolves — the same check [`validate_ftl`](crate::validate_ftl) runs on
-/// external translations. Returns one warning per locale with a problem,
+/// external translations — and fits the types and `(Element)` gaps of the
+/// default locale (`default_by_id`). Returns one warning per locale with a problem,
 /// starting with that locale's `file:line` and naming every problem found.
-fn unresolved_references(msg: &Message, graphs: &[BuildGraph]) -> Vec<String> {
-    // The accessor's arguments. `(Element)` variables aren't among them: they
-    // are never passed.
-    let allowed: Vec<&str> = msg.variables.iter().map(|v| v.id.as_str()).collect();
+fn unresolved_references(
+    msg: &Message,
+    contract: &Contract,
+    locales: &[Locale],
+    default: &Patterns,
+    default_by_id: &ById,
+) -> Vec<String> {
     let id = &msg.id;
 
+    // What the default locale's messages select by, as `(variable, key)`: the
+    // strings they use for an argument. Terms don't count: nothing says that
+    // the author of `[one]` in a term meant a string.
+    let default_uses =
+        Resolver::new(default).uses(&id.message, id.attribute.as_deref(), &msg.steps);
+    let words: HashSet<(&str, &str)> = default_uses
+        .iter()
+        .filter(|u| !u.owner.starts_with('-'))
+        .filter_map(|u| match u.used.as_ref() {
+            Some(Use { usage, route }) if *route == Route::Direct => match &**usage {
+                Usage::Selector { keys, .. } => Some(keys.iter().map(|k| (&*u.variable, &**k))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+
     let mut warnings = Vec::new();
-    for graph in graphs {
-        let Some(translation) = graph.by_id.get(&key(id)) else {
+    for locale in locales {
+        let Some(translation) = locale.patterns.by_id.get(&id.key()) else {
             continue; // missing messages are reported by the caller
         };
-        let mut resolver = Resolver::new(graph);
-        resolver.check(
+        let mut resolver = Resolver::new(&locale.patterns);
+        let uses = resolver.check(
             &id.message,
             id.attribute.as_deref(),
-            &translation.pattern_refs,
-            &allowed,
+            &translation.steps,
+            // `(Element)` variables aren't among these: they are never passed.
+            &contract.vars,
+            &contract.bool_vars,
         );
+        let clashes = argument_clashes(msg, &uses, locale, &words, default_by_id);
         let violations = resolver.into_violations();
         if violations.is_empty() {
+            if !clashes.is_empty() {
+                warnings.push(format!(
+                    "{}: {id} is not generated — the '{}' translation can't use its \
+                     arguments: {}",
+                    translation.location(),
+                    locale.lang.language_id,
+                    clashes.join("; "),
+                ));
+            }
             continue;
         }
         let violations: Vec<String> = violations.iter().map(ToString::to_string).collect();
@@ -238,20 +260,150 @@ fn unresolved_references(msg: &Message, graphs: &[BuildGraph]) -> Vec<String> {
             "{}:{}: {id} is not generated — the '{}' translation would fail to format: {}",
             translation.file,
             translation.line,
-            graph.lang.language_id,
+            locale.lang.language_id,
             violations.join("; "),
         ));
     }
     warnings
 }
 
+/// Where the inferred arguments of `msg` don't fit what one locale's
+/// translation (`locale`) does with them, in `uses`. `infer_arguments` compared
+/// the messages the default locale's message references; this covers every
+/// pattern that sees the arguments, in any locale.
+///
+/// The message's own variables are left out, as in `infer_arguments`. Boolean
+/// arguments are checked by the [`Resolver`], which knows their type too.
+fn argument_clashes(
+    msg: &Message,
+    uses: &[ArgumentUse],
+    locale: &Locale,
+    words: &HashSet<(&str, &str)>,
+    default_by_id: &ById,
+) -> Vec<String> {
+    let mut clashes = Vec::new();
+    for used in uses {
+        let Some(how) = &used.used else {
+            continue; // discarded, so it can't show a wrong text
+        };
+        let Some(arg) = msg.variables.iter().find(|v| v.id == used.variable) else {
+            continue;
+        };
+        if msg.uses_variable(&arg.id) {
+            continue;
+        }
+        // The default locale decides the types and gaps, if it has the message.
+        let key = split_reference(&used.owner);
+        let source = default_by_id.get(&key);
+        let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
+        let is_word = |key: &str| {
+            words.contains(&(arg.id.as_str(), key))
+                || source.is_some_and(|source| {
+                    let mut selectors = source.selectors.iter();
+                    selectors.any(|s| s.variable == arg.id && s.keys.iter().any(|k| k == key))
+                })
+        };
+        let owner = match locale.patterns.by_id.get(&key) {
+            Some(message) => message.describe(),
+            None => format!("term '{}'", used.owner),
+        };
+
+        let clash = if let Some(source) = source
+            && source.has_gap(&arg.id)
+        {
+            format!(
+                "${} is (Element) in {} but an argument of {}",
+                arg.id,
+                source.describe(),
+                msg.describe(),
+            )
+        } else if let (Some(source), Some(needed)) = (source, needed)
+            && needed.typ != VarType::Any
+            && needed.typ != arg.typ
+        {
+            let typ = match arg.typ {
+                VarType::Any => "untyped".to_string(),
+                typ => format!("({typ:?})"),
+            };
+            format!(
+                "${} is ({:?}) in {} but {typ} in {}",
+                arg.id,
+                needed.typ,
+                source.describe(),
+                msg.describe(),
+            )
+        } else if let Some(misuse) = misuse(arg.typ, how, is_word) {
+            format!(
+                "${} {misuse} in {owner} but is ({:?}) in {}",
+                arg.id,
+                arg.typ,
+                msg.describe(),
+            )
+        } else {
+            continue;
+        };
+        if !clashes.contains(&clash) {
+            clashes.push(clash);
+        }
+    }
+    clashes
+}
+
+/// How `used` misuses an argument of the type `typ`, giving a wrong text but
+/// no error: `NUMBER()` shows a string as `NUMBER()`, and a selector always
+/// picks its default if the argument can't match another key.
+///
+/// A plural category such as `[few]` is taken to mean a number, unless it's one
+/// of the strings the argument is known to be, which `is_word` tells.
+fn misuse(typ: VarType, used: &Use, is_word: impl Fn(&str) -> bool) -> Option<&'static str> {
+    // Whether the value is a number there, if that's known.
+    let is_number = match (used.route, typ) {
+        (_, VarType::Bool) => return None,
+        (Route::Direct, VarType::Any) => return None,
+        (Route::Direct, VarType::Number) => true,
+        (Route::Direct, VarType::String)
+        | (Route::AsText | Route::InText | Route::Sometimes, _) => false,
+    };
+    let matches = |key: &str| match (used.route, typ) {
+        (Route::Direct, VarType::Number) => is_number_key(key),
+        (Route::Direct, _) => !is_number_key(key) || (is_plural_category(key) && is_word(key)),
+        // It's text, so a plural category is a word like any other, but a
+        // number is neither.
+        (Route::AsText, VarType::Number) | (Route::InText, _) => false,
+        (Route::AsText, _) => !is_number_key(key) || is_plural_category(key),
+        // The other variants' text may match.
+        (Route::Sometimes, _) => true,
+    };
+    let fits = match &*used.usage {
+        Usage::Text => true,
+        Usage::Number => is_number,
+        // With only a default, no distinction is meant. Of two variants with
+        // the same key, the first is picked.
+        Usage::Selector { keys, default } => {
+            keys.len() == 1
+                || keys
+                    .iter()
+                    .enumerate()
+                    .any(|(i, key)| i != *default && matches(key) && !keys[..i].contains(key))
+        }
+    };
+    if fits {
+        return None;
+    }
+    Some(match (used.route, is_number) {
+        (Route::Direct, true) => "selects by text",
+        (Route::Direct, false) => "is used as a number",
+        _ => "is passed on as text that can't be used that way",
+    })
+}
+
 /// Warn about messages that exist in non-default locales but are absent from
 /// the default locale — they have no contract, so no accessor is generated.
-fn orphan_warnings(others: &[&BuildGraph], default: &LangBundle) -> Vec<String> {
+fn orphan_warnings(others: &[&Locale], default: &LangBundle) -> Vec<String> {
     let default_ids: HashSet<&Id> = default.messages.iter().map(|m| &m.id).collect();
     others
         .iter()
-        .flat_map(|graph| &graph.lang.messages)
+        .flat_map(|locale| &locale.lang.messages)
         .filter(|msg| !default_ids.contains(&msg.id))
         .map(|msg| {
             format!(

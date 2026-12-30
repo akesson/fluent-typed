@@ -5,6 +5,7 @@ mod attrib_only_gen;
 mod complex_gen;
 mod msg_element_gen;
 mod msg_number_gen;
+mod msg_reference_gen;
 mod msg_string_gen;
 mod msg_text_gen;
 mod msg_with_attrib_gen;
@@ -38,4 +39,31 @@ fn generated_bool_accessor_selects_both_branches() {
     let strings = msg_string_gen::L10n::En.load();
     assert_eq!(strings.msg_feature_status(true), "Enabled");
     assert_eq!(strings.msg_feature_status(false), "Disabled");
+}
+
+/// Accessors take the arguments of the messages they reference, and external
+/// translations are held to the same contract.
+#[test]
+fn referenced_arguments_are_passed_through() {
+    use msg_reference_gen::{L10n, L10nLanguage};
+    let strs = L10n::En.load();
+    let plain = |s: String| s.replace(['\u{2068}', '\u{2069}'], "");
+    assert_eq!(plain(strs.msg_welcome("Ada")), "Hello, Ada! Welcome back.");
+    // Its own arguments come first.
+    assert_eq!(
+        plain(strs.msg_inbox(3, "Ada")),
+        "Hello, Ada! Welcome back. You have 3 unread."
+    );
+    assert_eq!(plain(strs.msg_page_tooltip("Ada")), "Title for Ada");
+    assert_eq!(plain(strs.msg_status(true)), "Feature is on");
+    let banner = strs.msg_banner("Ada");
+    assert_eq!(banner.s0, "See ");
+    assert_eq!(plain(banner.s1), " now. Hello, Ada!");
+
+    let ftl = include_str!("msg_reference_gen.ftl");
+    L10nLanguage::new_external("en", ftl).unwrap();
+    // A translation may use the argument directly instead of the reference.
+    let inlined = ftl.replace("{ greeting } Welcome", "Welcome { $name }");
+    assert_ne!(inlined, ftl);
+    L10nLanguage::new_external("en", inlined).unwrap();
 }

@@ -13,7 +13,7 @@ the *message contract* compiled into the generated file before loading them:
 - no message uses a variable its accessor doesn't pass;
 - structured messages keep their `(Element)` markers;
 - every message and term it references exists, directly or through other
-  references, without reference cycles;
+  references, without reference cycles and at most 100 levels deep;
 - every function it calls is `NUMBER()`, the only one the runtime registers.
 
 These are the checks each locale gets at build time, using the same code. At build
@@ -104,8 +104,9 @@ Argument *types* aren't checked at runtime (see above). Two other mistakes give
 wrong text, but no panic:
 
 - A term that uses a variable its caller doesn't pass, such as `-brand = Acme { $x }`
-  used as `{ -brand }`, renders as `Acme {$x}`. (After a nested term reference the
+  used as `{ -brand }`, renders as `Acme {$x}`. (After a reference to another term the
   same mistake would panic, and that case *is* rejected.)
-- A `(Bool)` argument used outside a `[true]`/`[false]` selector in a *referenced*
-  message, such as `status = { state }` with `state = Feature is { $on }`, renders
-  the raw `true` or `false`. In the accessor's own message this is rejected.
+- A translation that needs another type for an argument than the default locale, such as
+  `NUMBER($name)` for a `(String)`, or that references a message where it is an
+  `(Element)`. The contract doesn't record this. The build does catch it for arguments
+  that come from a referenced message.

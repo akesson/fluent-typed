@@ -1,6 +1,7 @@
 mod builder;
 mod error;
 pub mod r#gen;
+mod infer;
 mod lang_bundle;
 pub mod lint;
 mod names;

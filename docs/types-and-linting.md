@@ -86,6 +86,27 @@ strs.msg_greeting_for(3);
 That's convenient, but the compiler can no longer catch a wrong argument. Add a type
 comment, or use `LintLevel::Strict` to require one for every variable.
 
+### Variables of referenced messages
+
+A referenced message is formatted with its caller's arguments, so the accessor takes
+those too, typed as in the referenced message:
+
+```ftl
+# $user (String) - The user's name.
+salutation = Hello, { $user }!
+
+# $days (Number) - Days since the last visit.
+welcome-back = { salutation } It's been { NUMBER($days) } days.
+```
+
+```rust
+strs.msg_welcome_back(3, "Ada"); // its own variables first, then the referenced ones
+```
+
+Write the type comment on the message that uses the variable. If the referenced
+messages can't share an argument, for example because they need different types for the
+same variable, the accessor isn't generated and a warning names both.
+
 ## Linting
 
 Because types come from comments, a mistake in a comment would silently leave a

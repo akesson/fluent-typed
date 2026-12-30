@@ -91,7 +91,7 @@ pub(crate) fn name_collisions(
     let mut methods: HashMap<String, &Message> = HashMap::new();
     let mut structs: HashMap<String, &Message> = HashMap::new();
     for &msg in messages {
-        let at = location(msg);
+        let at = msg.location();
         let id = &msg.id;
 
         let method = msg.accessor_name(prefix);
@@ -105,7 +105,7 @@ pub(crate) fn name_collisions(
             errors.push(format!(
                 "{at}: {id} and {} ({}) both generate the method `{method}`. Rename one.",
                 first.id,
-                location(first),
+                first.location(),
             ));
         } else {
             methods.insert(method, msg);
@@ -122,7 +122,7 @@ pub(crate) fn name_collisions(
                 errors.push(format!(
                     "{at}: {id} and {} ({}) both generate the struct `{name}`. Rename one.",
                     first.id,
-                    location(first),
+                    first.location(),
                 ));
             } else {
                 structs.insert(name, msg);
@@ -145,8 +145,4 @@ pub(crate) fn name_collisions(
     }
 
     errors
-}
-
-fn location(msg: &Message) -> String {
-    format!("{}:{}", msg.file, msg.line)
 }

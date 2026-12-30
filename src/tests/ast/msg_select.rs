@@ -97,6 +97,7 @@ fn typed() {
                 variable: "var".to_string(),
                 keys: vec!["key1".to_string(), "other".to_string()],
             }],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

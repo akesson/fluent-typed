@@ -14,3 +14,6 @@ feature-status = { $enabled ->
 greeting-for = Salut { $who }
 notice = { $icon } Vous avez { $count } non lus, voir { -privacy-link }.
 -privacy-link = notre politique de confidentialité
+
+salutation = Bonjour, { $user } !
+welcome-back = { salutation } Cela fait { NUMBER($days) } jours.

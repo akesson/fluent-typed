@@ -24,7 +24,8 @@ impl Message {
         let tic = TypeInComment::parse(&comment);
 
         if let Some(value) = message.value.as_ref() {
-            let (pattern_refs, selectors) = find_refs_and_selectors(value);
+            let steps = find_steps(value);
+            let (pattern_refs, selectors) = refs_and_selectors(&steps);
             let mut variables = find_variable_references(value);
             tic.update_types(&mut variables);
             let elements = find_elements(value, tic.element_vars(), tic.element_terms());
@@ -49,13 +50,15 @@ impl Message {
                 elements,
                 pattern_refs,
                 selectors,
+                steps,
                 file: file.to_owned(),
                 line: lines.line_of(message.id.name),
                 comment_line,
             });
         }
         for (idx, attribute) in message.attributes.iter().enumerate() {
-            let (pattern_refs, selectors) = find_refs_and_selectors(&attribute.value);
+            let steps = find_steps(&attribute.value);
+            let (pattern_refs, selectors) = refs_and_selectors(&steps);
             // The message comment also types the attributes' variables — a
             // fluent attribute cannot carry a comment of its own.
             let mut variables = find_variable_references(&attribute.value);
@@ -78,6 +81,7 @@ impl Message {
                 elements: vec![],
                 pattern_refs,
                 selectors,
+                steps,
                 file: file.to_owned(),
                 line: lines.line_of(attribute.id.name),
                 comment_line: if carries_comment { comment_line } else { 0 },
@@ -237,9 +241,17 @@ impl AstVariantExt for ast::Variant<&str> {
     fn is_number(&self) -> bool {
         match self.key {
             ast::VariantKey::NumberLiteral { .. } => true,
-            ast::VariantKey::Identifier { name } => {
-                ["zero", "one", "two", "few", "many", "other"].contains(&name)
-            }
+            ast::VariantKey::Identifier { name } => is_number_key(name),
         }
     }
+}
+
+/// Whether a number can pick the variant with this key: it's a number, which an
+/// identifier can't start like, or a plural category.
+pub fn is_number_key(key: &str) -> bool {
+    key.starts_with(|c: char| c == '-' || c.is_ascii_digit()) || is_plural_category(key)
+}
+
+pub fn is_plural_category(key: &str) -> bool {
+    ["zero", "one", "two", "few", "many", "other"].contains(&key)
 }

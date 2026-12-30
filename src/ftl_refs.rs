@@ -8,6 +8,7 @@
 //! held to exactly the rules a build-time locale is held to.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use fluent_syntax::ast;
 
@@ -51,109 +52,286 @@ impl Selector {
     }
 }
 
-/// Collect every reference in a pattern (`$variable`, `-term`, message,
-/// function), in document order, **independent of comments**, together with
-/// the selectors. Walks
+/// One step in resolving a pattern, in the order fluent-bundle takes them.
+///
+/// The order matters inside a term: fluent-bundle forgets the term's own
+/// arguments once another term has been resolved, and looks later variables up
+/// in the accessor's arguments. The [`Resolver`](crate::contract::Resolver)
+/// follows the steps to know whose arguments a variable is.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum Step {
+    /// Literal text.
+    Text,
+    Variable {
+        name: String,
+        usage: Usage,
+    },
+    /// A term reference; the name is as for [`Ref`]. Its arguments are
+    /// resolved first: the positional ones, which are then discarded, and the
+    /// named ones, which can be messages and function calls too.
+    Term {
+        name: String,
+        is_attribute: bool,
+        positional: Vec<Step>,
+        named: Vec<(String, Vec<Step>)>,
+    },
+    /// A message reference; the name is as for [`Ref`].
+    Message(String),
+    Function {
+        name: String,
+        positional: Vec<Step>,
+        named: Vec<Step>,
+    },
+    /// The selector, then *one* of the variants.
+    Select {
+        /// How the selector's text is used: [`Usage::Selector`].
+        usage: Usage,
+        selector: Vec<Step>,
+        variants: Vec<Vec<Step>>,
+    },
+}
+
+/// What a pattern uses a variable for.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+pub enum Usage {
+    /// Shown as it is.
+    Text,
+    /// Formatted by `NUMBER()`.
+    Number,
+    /// Selecting a variant, by the variants' keys.
+    Selector {
+        keys: Vec<String>,
+        /// The index in `keys` of the default variant.
+        default: usize,
+    },
+}
+
+impl Usage {
+    /// How many keys it has to be described with, at least one.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Selector { keys, .. } => keys.len(),
+            Self::Text | Self::Number => 1,
+        }
+    }
+}
+
+/// How a value gets to where it's used.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
+pub enum Route {
+    /// As the variable itself.
+    Direct,
+    /// As the text of a message or term, as in `-t(x: m)` with `m = { $n }`,
+    /// which makes even a number a string.
+    AsText,
+    /// With other text around it, as in `m = the { $n }`.
+    InText,
+    /// In some variants of a select, so the text can also be something else.
+    Sometimes,
+}
+
+/// What a variable is used for, and how its value gets there.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+pub struct Use {
+    pub usage: Rc<Usage>,
+    pub route: Route,
+}
+
+impl Use {
+    /// Whether a Boolean argument can be used like this: only in a selector,
+    /// where its two values pick different variants. One key is enough, unless
+    /// it's the default's: that variant is also what the other value picks.
+    pub fn suits_bool(&self) -> bool {
+        let Usage::Selector { keys, default } = &*self.usage else {
+            return false;
+        };
+        let picked = |value: &str| keys.iter().position(|k| k == value).unwrap_or(*default);
+        // With only a default, no distinction is meant.
+        match self.route {
+            Route::Direct | Route::AsText => keys.len() == 1 || picked("true") != picked("false"),
+            Route::InText => keys.len() == 1,
+            Route::Sometimes => true,
+        }
+    }
+}
+
+/// Every step in resolving `pattern`, **independent of comments**. Walks
 /// selects (selector and every variant body), call arguments and nested
-/// placeables. The references are intentionally not deduplicated, so a
-/// repeated reference (e.g. the same `(Element)` used twice) is preserved.
-pub fn find_refs_and_selectors(pattern: &ast::Pattern<&str>) -> (Vec<Ref>, Vec<Selector>) {
-    let mut collector = Collector::default();
-    collector.pattern(pattern);
-    (collector.refs, collector.selectors)
+/// placeables.
+pub fn find_steps(pattern: &ast::Pattern<&str>) -> Vec<Step> {
+    let mut steps = Vec::new();
+    pattern_steps(pattern, &mut steps);
+    steps
 }
 
-#[derive(Default)]
-struct Collector {
-    refs: Vec<Ref>,
-    selectors: Vec<Selector>,
-}
-
-impl Collector {
-    fn pattern(&mut self, pattern: &ast::Pattern<&str>) {
-        for element in &pattern.elements {
-            if let ast::PatternElement::Placeable { expression } = element {
-                self.expression(expression);
+/// The references in `steps` (`$variable`, `-term`, message, function), in
+/// document order, together with the selectors. The references are
+/// intentionally not deduplicated, so a repeated reference (e.g. the same
+/// `(Element)` used twice) is preserved.
+pub fn refs_and_selectors(steps: &[Step]) -> (Vec<Ref>, Vec<Selector>) {
+    fn visit(steps: &[Step], refs: &mut Vec<Ref>, selectors: &mut Vec<Selector>) {
+        for step in steps {
+            let (name, kind) = match step {
+                Step::Variable { name, usage } => {
+                    if let Usage::Selector { keys, .. } = usage {
+                        selectors.push(Selector {
+                            variable: name.clone(),
+                            keys: keys.clone(),
+                        });
+                    }
+                    (name, RefKind::Variable)
+                }
+                Step::Term {
+                    name,
+                    is_attribute: true,
+                    ..
+                } => (name, RefKind::TermAttribute),
+                Step::Term { name, .. } => (name, RefKind::Term),
+                Step::Message(name) => (name, RefKind::Message),
+                Step::Function { name, .. } => (name, RefKind::Function),
+                Step::Text => continue,
+                Step::Select {
+                    selector, variants, ..
+                } => {
+                    visit(selector, refs, selectors);
+                    for variant in variants {
+                        visit(variant, refs, selectors);
+                    }
+                    continue;
+                }
+            };
+            refs.push(Ref {
+                name: name.clone(),
+                kind,
+            });
+            match step {
+                Step::Term {
+                    positional, named, ..
+                } => {
+                    visit(positional, refs, selectors);
+                    for (_, argument) in named {
+                        visit(argument, refs, selectors);
+                    }
+                }
+                Step::Function {
+                    positional, named, ..
+                } => {
+                    visit(positional, refs, selectors);
+                    visit(named, refs, selectors);
+                }
+                _ => {}
             }
         }
     }
+    let (mut refs, mut selectors) = (Vec::new(), Vec::new());
+    visit(steps, &mut refs, &mut selectors);
+    (refs, selectors)
+}
 
-    fn expression(&mut self, expression: &ast::Expression<&str>) {
-        match expression {
-            ast::Expression::Inline(inline) => self.inline(inline),
-            ast::Expression::Select { selector, variants } => {
-                if let Some(variable) = selector_variable(selector) {
-                    self.selectors.push(Selector {
-                        variable: variable.to_owned(),
-                        keys: variants
-                            .iter()
-                            .map(|variant| match variant.key {
-                                ast::VariantKey::Identifier { name } => name.to_owned(),
-                                ast::VariantKey::NumberLiteral { value } => value.to_owned(),
-                            })
-                            .collect(),
-                    });
-                }
-                self.inline(selector);
-                for variant in variants {
-                    self.pattern(&variant.value);
-                }
-            }
+fn pattern_steps(pattern: &ast::Pattern<&str>, steps: &mut Vec<Step>) {
+    for element in &pattern.elements {
+        match element {
+            ast::PatternElement::Placeable { expression } => expression_steps(expression, steps),
+            ast::PatternElement::TextElement { .. } => steps.push(Step::Text),
         }
     }
+}
 
-    fn inline(&mut self, inline: &ast::InlineExpression<&str>) {
-        match inline {
-            ast::InlineExpression::VariableReference { id } => self.refs.push(Ref {
+fn expression_steps(expression: &ast::Expression<&str>, steps: &mut Vec<Step>) {
+    match expression {
+        ast::Expression::Inline(inline) => inline_steps(inline, Usage::Text, steps),
+        ast::Expression::Select { selector, variants } => {
+            let usage = Usage::Selector {
+                keys: variants
+                    .iter()
+                    .map(|variant| match variant.key {
+                        ast::VariantKey::Identifier { name } => name.to_owned(),
+                        ast::VariantKey::NumberLiteral { value } => value.to_owned(),
+                    })
+                    .collect(),
+                // The parser guarantees that there is one.
+                default: variants.iter().position(|v| v.default).unwrap_or(0),
+            };
+            let mut selector_steps = Vec::new();
+            match selector_variable(selector) {
+                Some(variable) => selector_steps.push(Step::Variable {
+                    name: variable.to_owned(),
+                    usage: usage.clone(),
+                }),
+                None => inline_steps(selector, Usage::Text, &mut selector_steps),
+            }
+            steps.push(Step::Select {
+                usage,
+                selector: selector_steps,
+                variants: variants.iter().map(|v| find_steps(&v.value)).collect(),
+            });
+        }
+    }
+}
+
+/// `usage` is what a variable found directly here is used for.
+fn inline_steps(inline: &ast::InlineExpression<&str>, usage: Usage, steps: &mut Vec<Step>) {
+    match inline {
+        ast::InlineExpression::VariableReference { id } => steps.push(Step::Variable {
+            name: id.name.to_owned(),
+            usage,
+        }),
+        ast::InlineExpression::TermReference {
+            id,
+            attribute,
+            arguments,
+        } => {
+            let (mut positional, mut named) = (Vec::new(), Vec::new());
+            if let Some(arguments) = arguments {
+                for argument in &arguments.positional {
+                    inline_steps(argument, Usage::Text, &mut positional);
+                }
+                for argument in &arguments.named {
+                    let mut steps = Vec::new();
+                    inline_steps(&argument.value, Usage::Text, &mut steps);
+                    named.push((argument.name.name.to_owned(), steps));
+                }
+            }
+            steps.push(Step::Term {
+                name: reference_name(id, attribute.as_ref()),
+                is_attribute: attribute.is_some(),
+                positional,
+                named,
+            });
+        }
+        ast::InlineExpression::FunctionReference { id, arguments } => {
+            let (mut positional, mut named) = (Vec::new(), Vec::new());
+            let usage = if id.name == "NUMBER" {
+                Usage::Number
+            } else {
+                Usage::Text
+            };
+            for argument in &arguments.positional {
+                inline_steps(argument, usage.clone(), &mut positional);
+            }
+            // The named ones are options.
+            for argument in &arguments.named {
+                inline_steps(&argument.value, Usage::Text, &mut named);
+            }
+            steps.push(Step::Function {
                 name: id.name.to_owned(),
-                kind: RefKind::Variable,
-            }),
-            ast::InlineExpression::TermReference {
-                id,
-                attribute,
-                arguments,
-            } => {
-                self.refs.push(match attribute {
-                    Some(a) => Ref {
-                        name: format!("{}.{}", id.name, a.name),
-                        kind: RefKind::TermAttribute,
-                    },
-                    None => Ref {
-                        name: id.name.to_owned(),
-                        kind: RefKind::Term,
-                    },
-                });
-                if let Some(arguments) = arguments {
-                    self.call_arguments(arguments);
-                }
-            }
-            ast::InlineExpression::FunctionReference { id, arguments } => {
-                self.refs.push(Ref {
-                    name: id.name.to_owned(),
-                    kind: RefKind::Function,
-                });
-                self.call_arguments(arguments)
-            }
-            ast::InlineExpression::MessageReference { id, attribute } => self.refs.push(Ref {
-                name: match attribute {
-                    Some(a) => format!("{}.{}", id.name, a.name),
-                    None => id.name.to_owned(),
-                },
-                kind: RefKind::Message,
-            }),
-            ast::InlineExpression::Placeable { expression } => self.expression(expression),
-            ast::InlineExpression::StringLiteral { .. }
-            | ast::InlineExpression::NumberLiteral { .. } => {}
+                positional,
+                named,
+            });
         }
+        ast::InlineExpression::MessageReference { id, attribute } => {
+            steps.push(Step::Message(reference_name(id, attribute.as_ref())));
+        }
+        ast::InlineExpression::Placeable { expression } => expression_steps(expression, steps),
+        ast::InlineExpression::StringLiteral { .. }
+        | ast::InlineExpression::NumberLiteral { .. } => steps.push(Step::Text),
     }
+}
 
-    fn call_arguments(&mut self, arguments: &ast::CallArguments<&str>) {
-        for positional in &arguments.positional {
-            self.inline(positional);
-        }
-        for named in &arguments.named {
-            self.inline(&named.value);
-        }
+fn reference_name(id: &ast::Identifier<&str>, attribute: Option<&ast::Identifier<&str>>) -> String {
+    match attribute {
+        Some(a) => format!("{}.{}", id.name, a.name),
+        None => id.name.to_owned(),
     }
 }
 
@@ -195,7 +373,7 @@ pub enum RefsIncompat {
 ///
 /// `vars` are the contract's argument names and `elements` its exact
 /// `(Element)` marker sequence (empty for a plain message); `refs` are the
-/// candidate pattern's references as returned by [`find_refs_and_selectors`].
+/// candidate pattern's references as returned by [`refs_and_selectors`].
 ///
 /// A plain message is compatible when every variable it references is a known
 /// contract argument (referencing *fewer* is fine — a translation may not need
