@@ -11,7 +11,7 @@
 //! registers. The build runs the same reference check on every locale.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -28,8 +28,9 @@ use crate::ftl_refs::{
 const KNOWN_FUNCTIONS: &[&str] = &["NUMBER"];
 
 /// How many patterns deep references can go below the accessor's own.
-/// fluent-bundle gives up after 100 placeables, and each level takes one, so
-/// nothing deeper formats. It also keeps the [`Resolver`]'s recursion bounded.
+/// Nested selects count too: fluent-bundle gives up after 100 placeables, and
+/// each level takes one, so nothing deeper formats. Together with the same limit
+/// for nested call arguments, it keeps the [`Resolver`]'s recursion bounded.
 const MAX_REFERENCE_DEPTH: usize = 100;
 
 /// How many findings the [`Resolver`] handles, plus how many more for each
@@ -504,13 +505,11 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
             );
         }
     }
-    for violation in resolver.into_violations() {
-        // A misused Boolean is found both in the message's own contract and
-        // through a message that references it.
-        if !violations.contains(&violation) {
-            violations.push(violation);
-        }
-    }
+    // A misused Boolean is found both in the message's own contract and through
+    // a message that references it.
+    let known: FxHashSet<ContractViolation> = violations.iter().cloned().collect();
+    let found = resolver.into_violations().into_iter();
+    violations.extend(found.filter(|violation| !known.contains(violation)));
 
     if violations.is_empty() {
         Ok(())
@@ -617,6 +616,10 @@ pub(crate) struct Resolver<'g, G: RefGraph> {
     reported: FxHashSet<ContractViolation>,
     /// The patterns being resolved, starting with the accessor's own.
     stack: Vec<String>,
+    /// How many patterns and selects are being resolved.
+    level: usize,
+    /// How many call arguments are being resolved.
+    argument_level: usize,
     /// The patterns already followed, by whose arguments they saw at first.
     /// Each is followed only once, whatever happens to its text.
     followed: FxHashMap<(String, Sees), Rc<Findings>>,
@@ -666,7 +669,7 @@ struct Findings {
     shown: BTreeSet<(Variable, Route)>,
     /// Whose arguments are seen afterwards.
     sees: Sees,
-    /// How many patterns deep the references go.
+    /// How many levels deep the references and nested selects go.
     depth: usize,
 }
 
@@ -696,6 +699,29 @@ impl Findings {
         self.add_uses(other);
         let at_least = if is_all { Route::Direct } else { Route::InText };
         self.add_shown(other, at_least);
+    }
+
+    /// Add the variants of a select, of which one is resolved.
+    fn add_variants(&mut self, variants: &[Self]) {
+        // How often each variable is shown, and by which route if always the
+        // same.
+        let mut shown: BTreeMap<&Variable, (usize, Route)> = BTreeMap::new();
+        for variant in variants {
+            self.add_uses(variant);
+            for (variable, route) in &variant.shown {
+                let (count, known) = shown.entry(variable).or_insert((0, *route));
+                *count += 1;
+                if known != route {
+                    *known = Route::Sometimes;
+                }
+            }
+        }
+        for (variable, (count, route)) in shown {
+            let always = count == variants.len();
+            let route = if always { route } else { Route::Sometimes };
+            self.shown.insert((variable.clone(), route));
+        }
+        self.depth += 1;
     }
 
     fn add_shown(&mut self, other: &Self, at_least: Route) {
@@ -774,6 +800,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             violations: Vec::new(),
             reported: FxHashSet::default(),
             stack: Vec::new(),
+            level: 1,
+            argument_level: 0,
             followed: FxHashMap::default(),
             budget: MAX_FINDINGS,
         }
@@ -860,10 +888,26 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             return true;
         }
         self.budget = 0;
+        self.too_complex();
+        false
+    }
+
+    fn too_complex(&mut self) {
         self.report(ContractViolation::ReferencesTooComplex {
             message: self.stack[0].clone(),
         });
-        false
+    }
+
+    /// [`Self::follow`] the steps of a call argument.
+    fn argument(&mut self, steps: &[Step], owner: &Rc<str>, sees: Sees) -> Findings {
+        if self.argument_level >= MAX_REFERENCE_DEPTH {
+            self.too_complex();
+            return Findings::new(sees);
+        }
+        self.argument_level += 1;
+        let found = self.follow(steps, owner, sees);
+        self.argument_level -= 1;
+        found
     }
 
     /// Follow the `steps` of `owner`'s pattern like fluent-bundle does, where
@@ -922,7 +966,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     });
                 }
                 for (i, argument) in positional.iter().enumerate() {
-                    let argument = self.step(argument, owner, found.sees);
+                    let argument = self.argument(std::slice::from_ref(argument), owner, found.sees);
                     found.sees = argument.sees;
                     // `NUMBER()` only uses its first argument.
                     match (name.as_str(), i) {
@@ -933,7 +977,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                         _ => found.add(&argument, false),
                     }
                 }
-                let named = self.follow(named, owner, found.sees);
+                let named = self.argument(named, owner, found.sees);
                 found.sees = named.sees;
                 found.add(&named, false);
             }
@@ -943,7 +987,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 named,
                 ..
             } => {
-                let discarded = self.follow(positional, owner, sees);
+                let discarded = self.argument(positional, owner, sees);
                 found.add_discarded(&discarded);
                 let term = self.term(name, owner);
                 if self.spend(term.len()) {
@@ -951,7 +995,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 }
                 let mut sees = discarded.sees;
                 for (parameter, argument) in named {
-                    let argument = self.follow(argument, owner, sees);
+                    let argument = self.argument(argument, owner, sees);
                     sees = argument.sees;
                     if self.spend(Findings::argument_len(&argument, &term, parameter)) {
                         found.add_argument(&argument, &term, parameter);
@@ -968,19 +1012,25 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 let selector = self.follow(selector, owner, sees);
                 found.add_used(&selector, &Rc::new(usage.clone()), Route::AsText);
                 found.sees = selector.sees;
+                if self.level > MAX_REFERENCE_DEPTH {
+                    self.too_complex();
+                    return found;
+                }
+                self.level += 1;
                 // Only one variant is resolved, so a term in one doesn't
                 // affect the others.
-                for (i, variant) in variants.iter().enumerate() {
-                    let variant = self.follow(variant, owner, selector.sees);
-                    if self.spend(variant.len()) {
-                        found.add(&variant, true);
-                    }
-                    if i == 0 {
-                        found.sees = variant.sees;
-                    } else if found.sees != variant.sees {
-                        found.sees = Sees::Either;
-                    }
+                let variants: Vec<Findings> = variants
+                    .iter()
+                    .map(|variant| self.follow(variant, owner, selector.sees))
+                    .collect();
+                self.level -= 1;
+                if self.spend(variants.iter().map(Findings::len).sum()) {
+                    found.add_variants(&variants);
                 }
+                let sees = variants.iter().map(|variant| variant.sees);
+                found.sees = sees
+                    .reduce(|a, b| if a == b { a } else { Sees::Either })
+                    .unwrap_or(selector.sees);
             }
         }
         found
@@ -990,8 +1040,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         let (name, attribute) = split_reference(reference);
         let graph = self.graph;
         let key = format!("-{reference}");
-        if let Some(steps) = graph.term_steps(name, attribute) {
-            return self.enter(key, &steps, Sees::Term);
+        if let Some(found) = self.enter(&key, Sees::Term, || graph.term_steps(name, attribute)) {
+            return found;
         }
         self.report(
             if attribute.is_some() && graph.term_steps(name, None).is_some() {
@@ -1013,8 +1063,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     fn message(&mut self, reference: &str, owner: &str, sees: Sees) -> Rc<Findings> {
         let (id, attribute) = split_reference(reference);
         let graph = self.graph;
-        if let Some(steps) = graph.message_steps(id, attribute) {
-            return self.enter(reference.to_string(), &steps, sees);
+        if let Some(found) = self.enter(reference, sees, || graph.message_steps(id, attribute)) {
+            return found;
         }
         self.report(if attribute.is_none() && graph.message_exists(id) {
             ContractViolation::ReferencedMessageHasNoValue {
@@ -1031,33 +1081,39 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     }
 
     /// Follow the pattern `key`, unless that was done before, would close a
-    /// reference cycle or goes too deep; the last two are reported.
-    fn enter(&mut self, key: String, steps: &[Step], sees: Sees) -> Rc<Findings> {
-        if let Some(start) = self.stack.iter().position(|k| *k == key) {
+    /// reference cycle or goes too deep; the last two are reported. `None` if
+    /// it isn't defined, so has no `steps`.
+    fn enter<'s>(
+        &mut self,
+        key: &str,
+        sees: Sees,
+        steps: impl FnOnce() -> Option<Cow<'s, [Step]>>,
+    ) -> Option<Rc<Findings>> {
+        if let Some(start) = self.stack.iter().position(|k| k == key) {
             let mut cycle = self.stack[start..].to_vec();
-            cycle.push(key);
+            cycle.push(key.to_string());
             self.report(ContractViolation::CyclicReference { cycle });
-            return Rc::new(Findings::new(sees));
+            return Some(Rc::new(Findings::new(sees)));
         }
-        let level = self.stack.len();
-        let state = (key, sees);
+        let state = (key.to_string(), sees);
         let known = self.followed.get(&state).cloned();
-        if level + known.as_ref().map_or(0, |f| f.depth - 1) > MAX_REFERENCE_DEPTH {
-            self.report(ContractViolation::ReferencesTooComplex {
-                message: self.stack[0].clone(),
-            });
-            return Rc::new(Findings::new(sees));
+        if self.level + known.as_ref().map_or(0, |f| f.depth - 1) > MAX_REFERENCE_DEPTH {
+            self.too_complex();
+            return Some(Rc::new(Findings::new(sees)));
         }
-        if let Some(known) = known {
+        if known.is_some() {
             return known;
         }
-        self.stack.push(state.0.clone());
-        let mut found = self.follow(steps, &state.0.as_str().into(), sees);
+        let steps = steps()?;
+        self.stack.push(key.to_string());
+        self.level += 1;
+        let mut found = self.follow(&steps, &key.into(), sees);
+        self.level -= 1;
         self.stack.pop();
         found.depth += 1;
         let found = Rc::new(found);
         self.followed.insert(state, found.clone());
-        found
+        Some(found)
     }
 }
 

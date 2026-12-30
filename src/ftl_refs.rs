@@ -126,6 +126,8 @@ pub enum Route {
     AsText,
     /// With other text around it, as in `m = the { $n }`.
     InText,
+    /// In some variants of a select, so the text can also be something else.
+    Sometimes,
 }
 
 /// What a variable is used for, and how its value gets there.
@@ -145,7 +147,11 @@ impl Use {
         };
         let picked = |value: &str| keys.iter().position(|k| k == value).unwrap_or(*default);
         // With only a default, no distinction is meant.
-        keys.len() == 1 || (self.route != Route::InText && picked("true") != picked("false"))
+        match self.route {
+            Route::Direct | Route::AsText => keys.len() == 1 || picked("true") != picked("false"),
+            Route::InText => keys.len() == 1,
+            Route::Sometimes => true,
+        }
     }
 }
 

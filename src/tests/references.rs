@@ -480,6 +480,12 @@ fn plural_words_the_default_locale_uses_as_strings_are_strings() {
     let own = "label = x\nstatus = { $size ->\n    [few] peu\n   *[many] bcp\n}\n";
     assert_eq!(few(own), "peu");
     assert!(analyze(&[("en", en), ("fr", own)]).0);
+    // And where its version of `status` references another message.
+    let label = "label = { $size ->\n    [few] a few\n   *[many] many\n}\n";
+    let other =
+        format!("# $size (String)\na = {{ $size }}\n# $size (String)\n{label}status = {{ a }}\n");
+    let fr_label = format!("a = x\n{label}status = {{ label }}\n");
+    assert!(analyze(&[("en", &other), ("fr", &fr_label)]).0);
     for key in ["one", "1"] {
         assert!(!analyze(&[("en", en), ("fr", &fr(key))]).0, "{key}");
     }
@@ -718,6 +724,66 @@ fn a_file_that_combines_into_too_much_is_rejected() {
         assert!(!bool_is_accepted(&ftl));
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
+
+    // Many violations, and many references to one large message.
+    let unknown = format!(
+        "m = {}\nstatus = {{ m }}\n",
+        many(40_000, &|i| format!("{{ $a{i} }}"))
+    );
+    let same = format!(
+        "m = {}\nstatus = {}\n",
+        "{ $on }".repeat(8000),
+        "{ m }".repeat(8000)
+    );
+    for ftl in [unknown, same] {
+        let start = std::time::Instant::now();
+        assert!(!bool_is_accepted(&ftl));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn nesting_counts_towards_the_depth() {
+    let nest = |levels: usize, inner: &str| {
+        let mut nested = inner.to_string();
+        for _ in 0..levels {
+            nested = format!("{{ $on ->\n    [true] x\n   *[false] {nested}\n}}");
+        }
+        nested
+    };
+    for levels in [1, 99, 100, 101] {
+        let ftl = format!("status = {{ m }}\nm = {}\n", nest(levels - 1, "x"));
+        let formats = render(&ftl, "on", "false".into()).is_ok();
+        assert_eq!(formats, levels <= 100);
+        assert_eq!(bool_is_accepted(&ftl), formats, "{levels}");
+    }
+    // Rejected, rather than overflowing the stack.
+    let selects: String = (0..99)
+        .map(|i| format!("m{i} = {}\n", nest(20, &format!("{{ m{} }}", i + 1))))
+        .collect();
+    let arguments: String = (0..99)
+        .map(|i| {
+            let (open, close) = ("NUMBER(".repeat(30), ")".repeat(30));
+            format!("m{i} = {{ {open}m{}{close} }}\n", i + 1)
+        })
+        .collect();
+    for links in [selects, arguments] {
+        assert!(!bool_is_accepted(&format!(
+            "status = {{ m0 }}\n{links}m99 = x\n"
+        )));
+    }
+}
+
+#[test]
+fn a_passed_on_message_may_have_a_word_for_the_term() {
+    let en = "# $n (Number)\ncount = { $n }\nstatus = { count } files\n";
+    let fr = "count = { $n ->\n    [one] one\n   *[other] { $n }\n}\n\
+              -files = { $c ->\n    [one] fichier\n   *[other] fichiers\n}\n\
+              status = { count } { -files(c: count) }\n";
+    assert_eq!(render(fr, "n", 1.into()).unwrap(), "one fichier");
+    assert_eq!(render(fr, "n", 5.into()).unwrap(), "5 fichiers");
+    let (generated, warnings) = analyze(&[("en", en), ("fr", fr)]);
+    assert!(generated, "{warnings:?}");
 }
 
 #[test]

@@ -296,6 +296,13 @@ fn argument_clashes(
         let key = split_reference(&used.owner);
         let source = default_by_id.get(&key);
         let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
+        let is_word = |key: &str| {
+            words.contains(&(arg.id.as_str(), key))
+                || source.is_some_and(|source| {
+                    let mut selectors = source.selectors.iter();
+                    selectors.any(|s| s.variable == arg.id && s.keys.iter().any(|k| k == key))
+                })
+        };
         let owner = match locale.patterns.by_id.get(&key) {
             Some(message) => message.describe(),
             None => format!("term '{}'", used.owner),
@@ -325,9 +332,7 @@ fn argument_clashes(
                 source.describe(),
                 msg.describe(),
             )
-        } else if let Some(misuse) =
-            misuse(arg.typ, how, |key| words.contains(&(arg.id.as_str(), key)))
-        {
+        } else if let Some(misuse) = misuse(arg.typ, how, is_word) {
             format!(
                 "${} {misuse} in {owner} but is ({:?}) in {}",
                 arg.id,
@@ -356,7 +361,8 @@ fn misuse(typ: VarType, used: &Use, is_word: impl Fn(&str) -> bool) -> Option<&'
         (_, VarType::Bool) => return None,
         (Route::Direct, VarType::Any) => return None,
         (Route::Direct, VarType::Number) => true,
-        (Route::Direct, VarType::String) | (Route::AsText | Route::InText, _) => false,
+        (Route::Direct, VarType::String)
+        | (Route::AsText | Route::InText | Route::Sometimes, _) => false,
     };
     let matches = |key: &str| match (used.route, typ) {
         (Route::Direct, VarType::Number) => is_number_key(key),
@@ -365,6 +371,8 @@ fn misuse(typ: VarType, used: &Use, is_word: impl Fn(&str) -> bool) -> Option<&'
         // number is neither.
         (Route::AsText, VarType::Number) | (Route::InText, _) => false,
         (Route::AsText, _) => !is_number_key(key) || is_plural_category(key),
+        // The other variants' text may match.
+        (Route::Sometimes, _) => true,
     };
     let fits = match &*used.usage {
         Usage::Text => true,
