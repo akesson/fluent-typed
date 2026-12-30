@@ -220,7 +220,8 @@ fn untyped_variables(
 ) -> Vec<String> {
     msg.variables
         .iter()
-        .filter(|v| untyped.contains(&v.id.as_str()) && msg.uses_variable(&v.id))
+        .filter(|v| v.typ == VarType::Any && msg.uses_variable(&v.id))
+        .filter(|v| untyped.contains(&v.id.as_str()))
         .filter(|v| !element_vars.contains(&(msg.id.message.as_str(), v.id.as_str())))
         .map(|v| {
             format!(

@@ -1119,6 +1119,16 @@ fn an_untyped_inferred_argument_is_reported_where_it_is_used() {
 }
 
 #[test]
+fn a_typed_use_of_an_untyped_inferred_argument_is_not_reported() {
+    // The term ignores `b`, so the untyped use in `a` decides the type.
+    let ftl = "# $n (Number)\nb = { $n }\na = { $n }\n-label = Files\n\
+               status = { -label(b) } { a }\n";
+    let untyped = lints_of(ftl).untyped;
+    assert_eq!(untyped.len(), 1, "{untyped:?}");
+    assert!(untyped[0].contains("message 'a'"), "{untyped:?}");
+}
+
+#[test]
 fn annotating_an_inferred_argument_on_the_caller_points_to_the_source() {
     let lints = lints_of(
         "# $name (String)\ngreeting = Hi { $name }\n\n# $name (String)\nwelcome = { greeting }\n",
