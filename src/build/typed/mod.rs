@@ -5,7 +5,8 @@ use std::fmt::Display;
 
 use crate::build::r#gen::StrExt;
 
-pub use crate::ftl_refs::{Ref, RefKind, Selector, find_refs_and_selectors};
+pub use crate::ftl_refs::{Ref, RefKind, Selector, Step, find_steps, refs_and_selectors};
+pub use parse_ast::is_number_key;
 pub use type_in_comment::{Annotation, annotation};
 
 #[derive(Debug)]
@@ -25,9 +26,9 @@ pub struct Message {
     /// Direct variable selectors and their variant keys, used to validate
     /// Boolean selector contracts across locales.
     pub selectors: Vec<Selector>,
-    /// The variables the pattern's syntax uses as numbers (`NUMBER($n)` or a
-    /// plural selector), whatever the comment says.
-    pub numbers: Vec<String>,
+    /// The steps in resolving the pattern, which `pattern_refs` and `selectors`
+    /// are taken from.
+    pub steps: Vec<Step>,
     /// The `.ftl` file this message was parsed from (for diagnostics).
     pub file: String,
     /// The 1-based line of the message (or attribute) id.
@@ -68,7 +69,8 @@ impl Message {
 /// Equality compares the *semantic* shape of a message — its id, comment,
 /// variables, elements and pattern references — and deliberately ignores the
 /// source-location fields (`file`, `line`, `comment_line`), which are diagnostic
-/// metadata rather than identity.
+/// metadata rather than identity, and `steps`, whose content the references and
+/// selectors repeat.
 impl PartialEq for Message {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -77,7 +79,6 @@ impl PartialEq for Message {
             && self.elements == other.elements
             && self.pattern_refs == other.pattern_refs
             && self.selectors == other.selectors
-            && self.numbers == other.numbers
     }
 }
 

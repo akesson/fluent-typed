@@ -24,9 +24,9 @@ impl Message {
         let tic = TypeInComment::parse(&comment);
 
         if let Some(value) = message.value.as_ref() {
-            let (pattern_refs, selectors) = find_refs_and_selectors(value);
+            let steps = find_steps(value);
+            let (pattern_refs, selectors) = refs_and_selectors(&steps);
             let mut variables = find_variable_references(value);
-            let numbers = number_variables(&variables);
             tic.update_types(&mut variables);
             let elements = find_elements(value, tic.element_vars(), tic.element_terms());
             // Element variables are positional gaps, not function arguments.
@@ -50,18 +50,18 @@ impl Message {
                 elements,
                 pattern_refs,
                 selectors,
-                numbers,
+                steps,
                 file: file.to_owned(),
                 line: lines.line_of(message.id.name),
                 comment_line,
             });
         }
         for (idx, attribute) in message.attributes.iter().enumerate() {
-            let (pattern_refs, selectors) = find_refs_and_selectors(&attribute.value);
+            let steps = find_steps(&attribute.value);
+            let (pattern_refs, selectors) = refs_and_selectors(&steps);
             // The message comment also types the attributes' variables — a
             // fluent attribute cannot carry a comment of its own.
             let mut variables = find_variable_references(&attribute.value);
-            let numbers = number_variables(&variables);
             tic.update_types(&mut variables);
             // A message with no value of its own produced no value-Message to
             // carry its comment; attach it to the first attribute so the
@@ -81,7 +81,7 @@ impl Message {
                 elements: vec![],
                 pattern_refs,
                 selectors,
-                numbers,
+                steps,
                 file: file.to_owned(),
                 line: lines.line_of(attribute.id.name),
                 comment_line: if carries_comment { comment_line } else { 0 },
@@ -89,15 +89,6 @@ impl Message {
         }
         found
     }
-}
-
-/// The variables typed `Number`: by the syntax, if comments aren't applied yet.
-fn number_variables(variables: &[Variable]) -> Vec<String> {
-    variables
-        .iter()
-        .filter(|v| v.typ == VarType::Number)
-        .map(|v| v.id.clone())
-        .collect()
 }
 
 /// Collect every `$variable` referenced anywhere in a message pattern, in the
@@ -250,9 +241,14 @@ impl AstVariantExt for ast::Variant<&str> {
     fn is_number(&self) -> bool {
         match self.key {
             ast::VariantKey::NumberLiteral { .. } => true,
-            ast::VariantKey::Identifier { name } => {
-                ["zero", "one", "two", "few", "many", "other"].contains(&name)
-            }
+            ast::VariantKey::Identifier { name } => is_number_key(name),
         }
     }
+}
+
+/// Whether a number can pick the variant with this key: it's a number, which an
+/// identifier can't start like, or a plural category.
+pub fn is_number_key(key: &str) -> bool {
+    key.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+        || ["zero", "one", "two", "few", "many", "other"].contains(&key)
 }

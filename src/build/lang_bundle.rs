@@ -10,7 +10,7 @@ use crate::build::LineIndex;
 use crate::build::infer::infer_arguments;
 use crate::build::typed::Id;
 use crate::build::utils::ftl_files;
-use crate::ftl_refs::{Ref, Selector, find_refs_and_selectors};
+use crate::ftl_refs::{Step, find_steps};
 
 /// A single line of a standalone `#` comment — one that is *not* attached to a
 /// message. Used by the linter to flag type annotations detached from their
@@ -22,9 +22,6 @@ pub struct CommentLine {
     pub text: String,
 }
 
-/// The references and selectors of a term's pattern.
-type TermRefs = (Vec<Ref>, Vec<Selector>);
-
 #[derive(Debug)]
 pub struct LangBundle {
     pub language_name: Option<String>,
@@ -32,10 +29,10 @@ pub struct LangBundle {
     pub messages: Vec<Message>,
     pub standalone_comments: Vec<CommentLine>,
     pub ftl: String,
-    /// Every term's references, by name (without `-`), and every term
-    /// attribute's, by `name.attribute`, for checking that a message's
+    /// The steps in resolving every term, by name (without `-`), and every term
+    /// attribute, by `name.attribute`, for checking that a message's
     /// references resolve. The first definition wins.
-    pub term_refs: HashMap<String, TermRefs>,
+    pub term_steps: HashMap<String, Vec<Step>>,
     /// Messages that can't take the arguments of the messages they reference,
     /// with a description of each conflict (see `infer_arguments`).
     pub arg_conflicts: HashMap<Id, Vec<String>>,
@@ -54,12 +51,12 @@ impl LangBundle {
         let lines = LineIndex::new(ftl);
         let mut seen = SeenIds::default();
         let mut errors = Vec::new();
-        let mut term_refs = HashMap::new();
+        let mut term_steps = HashMap::new();
         let mut messages = to_messages(
             &ast,
             deny_duplicate_keys,
             &mut seen,
-            &mut term_refs,
+            &mut term_steps,
             &path,
             &lines,
             &mut errors,
@@ -74,7 +71,7 @@ impl LangBundle {
             messages,
             standalone_comments: standalone_comments(&ast, &lines, &path.display().to_string()),
             ftl: ftl.to_string(),
-            term_refs,
+            term_steps,
             arg_conflicts,
         })
     }
@@ -93,7 +90,7 @@ impl LangBundle {
             messages: Vec::new(),
             standalone_comments: Vec::new(),
             ftl: String::new(),
-            term_refs: HashMap::new(),
+            term_steps: HashMap::new(),
             arg_conflicts: HashMap::new(),
         };
         let mut errors: Vec<BuildError> = Vec::new();
@@ -150,7 +147,7 @@ impl LangBundle {
                 &ast,
                 deny_duplicate_keys,
                 &mut seen,
-                &mut bundle.term_refs,
+                &mut bundle.term_steps,
                 &path,
                 &lines,
                 &mut errors,
@@ -234,7 +231,7 @@ fn to_messages(
     ast: &Resource<&str>,
     deny_duplicate_keys: bool,
     seen: &mut SeenIds,
-    term_refs: &mut HashMap<String, TermRefs>,
+    term_steps: &mut HashMap<String, Vec<Step>>,
     path: &Path,
     lines: &LineIndex,
     errors: &mut Vec<BuildError>,
@@ -257,13 +254,11 @@ fn to_messages(
                 seen.term_names
                     .entry(t.id.name.to_owned())
                     .or_insert_with(|| (path.to_path_buf(), line));
-                if !term_refs.contains_key(t.id.name) {
-                    term_refs.insert(t.id.name.to_owned(), find_refs_and_selectors(&t.value));
+                if !term_steps.contains_key(t.id.name) {
+                    term_steps.insert(t.id.name.to_owned(), find_steps(&t.value));
                     for a in &t.attributes {
-                        term_refs.insert(
-                            format!("{}.{}", t.id.name, a.id.name),
-                            find_refs_and_selectors(&a.value),
-                        );
+                        term_steps
+                            .insert(format!("{}.{}", t.id.name, a.id.name), find_steps(&a.value));
                     }
                 }
                 continue;

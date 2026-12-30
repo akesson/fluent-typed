@@ -106,21 +106,17 @@ fn typed() {
                 Ref {
                     name: "num".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
                 Ref {
                     name: "num".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
             ],
             selectors: vec![Selector {
-                after_term: false,
                 variable: "num".to_string(),
-                default: 1,
                 keys: vec!["0".to_string(), "other".to_string()],
             }],
-            numbers: vec!["num".to_string()],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

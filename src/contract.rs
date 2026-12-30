@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::L10nError;
 use crate::ftl_refs::{
-    Ref, RefKind, RefsIncompat, Selector, check_bools, check_refs, find_refs_and_selectors,
+    RefKind, RefsIncompat, Step, Usage, check_refs, find_steps, refs_and_selectors,
 };
 
 /// The functions the runtime registers: fluent-bundle's builtins. Calling any
@@ -102,7 +102,8 @@ pub enum ContractViolation {
         found: Vec<String>,
     },
     /// A Boolean variable's selector does not contain exactly `[true]` and
-    /// `[false]` branches, or, in a referenced message or term, neither.
+    /// `[false]` branches, or, in a referenced message or term, picks the same
+    /// one for both values.
     BoolSelectorMismatch {
         /// The message id, or `-term` when it's in a term.
         message: String,
@@ -157,8 +158,8 @@ pub enum ContractViolation {
         /// Where the reference was found.
         referenced_from: String,
     },
-    /// A term uses a variable after referencing another term. fluent-bundle
-    /// then looks the variable up in the accessor's arguments instead of the
+    /// A term uses a variable after referencing another term, directly or
+    /// through a message that references one. fluent-bundle then looks the variable up in the accessor's arguments instead of the
     /// term's own, even ones passed explicitly (`{ -term(x: 1) }`); the
     /// accessor doesn't pass it, so formatting fails at runtime. Moving the
     /// variable before the nested term avoids it.
@@ -290,9 +291,9 @@ impl fmt::Display for ContractViolation {
                 message,
             } => write!(
                 f,
-                "term '{term}' uses '${variable}' after referencing another term, where \
-                 '${variable}' is looked up in the arguments of '{message}', which doesn't \
-                 pass it; move '${variable}' before the nested term",
+                "term '{term}' uses '${variable}' after referencing another term (directly or \
+                 through a message), where '${variable}' is looked up in the arguments of '{message}', which doesn't \
+                 pass it; move '${variable}' before that reference",
             ),
             Self::UnknownFunction {
                 function,
@@ -348,8 +349,8 @@ fn write_owner(f: &mut fmt::Formatter<'_>, owner: &str, attribute: Option<&str>)
 ///   (transitively) is defined, with no reference cycles;
 /// - every function called is `NUMBER()`, the only one the runtime registers;
 /// - a referenced message uses only variables the accessor passes (it sees the
-///   caller's arguments), and Boolean ones only as selectors with a `[true]` or
-///   `[false]` variant.
+///   caller's arguments), and Boolean ones only as selectors that pick different
+///   variants for `true` and `false`.
 ///
 /// Contract violations are *collected* — the returned
 /// [`L10nError::Validation`] lists every problem, not just the first — so a
@@ -407,7 +408,8 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
             }
         };
 
-        let (refs, selectors) = find_refs_and_selectors(pattern);
+        let steps = find_steps(pattern);
+        let (refs, selectors) = refs_and_selectors(&steps);
         let elements: Vec<(&str, RefKind)> = contract
             .elements
             .iter()
@@ -430,17 +432,50 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
             violations.extend(
                 incompatibilities
                     .into_iter()
-                    .map(|i| to_violation(contract.message, contract.attribute, i)),
+                    .map(|incompat| match incompat {
+                        RefsIncompat::UnknownVariable { variable } => {
+                            ContractViolation::UnknownVariable {
+                                message: contract.message.to_string(),
+                                attribute: contract.attribute.map(str::to_string),
+                                variable,
+                            }
+                        }
+                        RefsIncompat::ElementMismatch { expected, found } => {
+                            ContractViolation::ElementMismatch {
+                                message: contract.message.to_string(),
+                                expected: render_elements(&expected),
+                                found: render_elements(&found),
+                            }
+                        }
+                        RefsIncompat::BoolSelectorMismatch { variable, found } => {
+                            ContractViolation::BoolSelectorMismatch {
+                                message: contract.message.to_string(),
+                                attribute: contract.attribute.map(str::to_string),
+                                variable,
+                                found,
+                            }
+                        }
+                        RefsIncompat::BoolReferenceOutsideSelector { variable } => {
+                            ContractViolation::BoolReferenceOutsideSelector {
+                                message: contract.message.to_string(),
+                                attribute: contract.attribute.map(str::to_string),
+                                variable,
+                            }
+                        }
+                    }),
             );
         }
 
-        resolver.check(
-            contract.message,
-            contract.attribute,
-            &refs,
-            contract.vars,
-            contract.bool_vars,
-        );
+        // Nothing to resolve: the common case, kept cheap.
+        if refs.iter().any(|r| r.kind != RefKind::Variable) {
+            resolver.check(
+                contract.message,
+                contract.attribute,
+                &steps,
+                contract.vars,
+                contract.bool_vars,
+            );
+        }
     }
     for violation in resolver.into_violations() {
         // A misused Boolean is found both in the message's own contract and
@@ -454,43 +489,6 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
         Ok(())
     } else {
         Err(L10nError::Validation { violations })
-    }
-}
-
-/// Report `incompat` as a violation by `message` (or its `attribute`).
-fn to_violation(
-    message: &str,
-    attribute: Option<&str>,
-    incompat: RefsIncompat,
-) -> ContractViolation {
-    let message = message.to_string();
-    let attribute = attribute.map(str::to_string);
-    match incompat {
-        RefsIncompat::UnknownVariable { variable } => ContractViolation::UnknownVariable {
-            message,
-            attribute,
-            variable,
-        },
-        RefsIncompat::ElementMismatch { expected, found } => ContractViolation::ElementMismatch {
-            message,
-            expected: render_elements(&expected),
-            found: render_elements(&found),
-        },
-        RefsIncompat::BoolSelectorMismatch { variable, found } => {
-            ContractViolation::BoolSelectorMismatch {
-                message,
-                attribute,
-                variable,
-                found,
-            }
-        }
-        RefsIncompat::BoolReferenceOutsideSelector { variable } => {
-            ContractViolation::BoolReferenceOutsideSelector {
-                message,
-                attribute,
-                variable,
-            }
-        }
     }
 }
 
@@ -538,55 +536,50 @@ pub(crate) fn find_pattern<'a>(
     }
 }
 
-/// A pattern's references and selectors, borrowed if already collected.
-pub(crate) type PatternRefs<'a> = (Cow<'a, [Ref]>, Cow<'a, [Selector]>);
-
-/// What the [`Resolver`] needs to know about a translation: the references of
-/// each message pattern and term, and whether they exist.
+/// What the [`Resolver`] needs to know about a translation: the steps in
+/// resolving each message pattern and term, and whether they exist.
 pub(crate) trait RefGraph {
-    /// The references and selectors of `message`'s value, or of its
-    /// `attribute`; `None` when that pattern isn't defined.
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>>;
+    /// The steps of `message`'s value, or of its `attribute`; `None` when that
+    /// pattern isn't defined.
+    fn message_steps(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>>;
     /// Whether `message` is defined at all (with or without a value).
     fn message_exists(&self, message: &str) -> bool;
-    /// The references and selectors of the term `name` (without `-`), or of its
-    /// `attribute`; `None` when that pattern isn't defined.
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>>;
+    /// The steps of the term `name` (without `-`), or of its `attribute`;
+    /// `None` when that pattern isn't defined.
+    fn term_steps(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>>;
 }
 
-/// A [`RefGraph`] over a parsed resource, as [`validate_ftl`] has. References
-/// are collected when a pattern is walked.
+/// A [`RefGraph`] over a parsed resource, as [`validate_ftl`] has. Steps are
+/// collected when a pattern is walked.
 pub(crate) struct AstGraph<'a> {
     messages: Messages<'a>,
     terms: Terms<'a>,
 }
 
 impl RefGraph for AstGraph<'_> {
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
+    fn message_steps(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>> {
         let pattern = find_pattern(&self.messages, message, attribute)?;
-        let (refs, selectors) = find_refs_and_selectors(pattern);
-        Some((Cow::Owned(refs), Cow::Owned(selectors)))
+        Some(Cow::Owned(find_steps(pattern)))
     }
 
     fn message_exists(&self, message: &str) -> bool {
         self.messages.contains_key(message)
     }
 
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
+    fn term_steps(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>> {
         let term = self.terms.get(name)?;
         let pattern = match attribute {
             Some(a) => &term.attributes.iter().find(|x| x.id.name == a)?.value,
             None => &term.value,
         };
-        let (refs, selectors) = find_refs_and_selectors(pattern);
-        Some((Cow::Owned(refs), Cow::Owned(selectors)))
+        Some(Cow::Owned(find_steps(pattern)))
     }
 }
 
 /// Checks that everything a generated accessor's pattern references resolves:
 /// messages, attributes and terms exist (transitively, without cycles), every
 /// function is one the runtime registers, and variables that end up looked up
-/// in the accessor's arguments are ones it passes.
+/// in the accessor's arguments are ones it passes, used as their type allows.
 ///
 /// Used by [`validate_ftl`] and by the build, for every locale, so both hold
 /// translations to the same rules. Only entries reachable from the checked
@@ -595,19 +588,36 @@ pub(crate) struct Resolver<'g, G: RefGraph> {
     graph: &'g G,
     violations: Vec<ContractViolation>,
     reported: FxHashSet<ContractViolation>,
-    /// See [`Resolver::sees_arguments`].
-    sees_arguments: Vec<String>,
 }
 
-/// Where a walk is: the entries on the current reference path (for cycle
-/// detection), the entries already walked for this accessor, and the
-/// accessor's own name and arguments.
-struct Walk<'s> {
+/// A variable that fluent-bundle looks up in the accessor's arguments.
+pub(crate) struct ArgumentUse {
+    /// The pattern that uses it: `message`, `message.attribute` or `-term`.
+    pub(crate) owner: String,
+    pub(crate) variable: String,
+    pub(crate) usage: Usage,
+}
+
+/// Whose arguments a pattern sees at some point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Sees {
+    /// Those of the term being resolved. A variable missing from them renders
+    /// as `{$x}`, without an error.
+    Term,
+    /// The accessor's, or possibly the accessor's, if that depends on which
+    /// variant of a select is resolved.
+    Accessor,
+}
+
+/// The state while following one accessor's pattern.
+struct Walk {
+    /// The patterns being resolved, for cycle detection.
     stack: Vec<String>,
-    visited: FxHashSet<String>,
-    accessor: String,
-    allowed: &'s [&'s str],
-    bool_vars: &'s [&'s str],
+    /// The patterns already followed, by what they saw to begin with, and what
+    /// was seen after them.
+    followed: FxHashMap<(String, Sees), Sees>,
+    /// Every use of the accessor's arguments.
+    uses: Vec<ArgumentUse>,
 }
 
 impl<'g, G: RefGraph> Resolver<'g, G> {
@@ -616,47 +626,42 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             graph,
             violations: Vec::new(),
             reported: FxHashSet::default(),
-            sees_arguments: Vec::new(),
         }
     }
 
-    /// Check the pattern of `message` (or its `attribute`), whose references
-    /// are `refs` and whose accessor passes the variables in `allowed`, its
+    /// Check the pattern of `message` (or its `attribute`), which resolves in
+    /// `steps` and whose accessor passes the variables in `allowed`, its
     /// arguments. `(Element)` variables are not arguments: they're never
     /// passed, so a referenced message can't use them. `bool_vars` are the
     /// arguments that are `(Bool)`.
     ///
     /// The pattern's own variables are not checked here; that's [`check_refs`].
+    ///
+    /// Returns every use of the accessor's arguments, the pattern's own
+    /// included, for the build to compare with their types.
     pub(crate) fn check(
         &mut self,
         message: &str,
         attribute: Option<&str>,
-        refs: &[Ref],
+        steps: &[Step],
         allowed: &[&str],
         bool_vars: &[&str],
-    ) {
-        // Nothing to resolve: the common case, kept cheap.
-        if refs.iter().all(|r| r.kind == RefKind::Variable) {
-            return;
-        }
+    ) -> Vec<ArgumentUse> {
         let accessor = render_reference(message, attribute);
         let mut walk = Walk {
             stack: vec![accessor.clone()],
-            visited: FxHashSet::default(),
-            accessor: accessor.clone(),
-            allowed,
-            bool_vars,
+            followed: FxHashMap::default(),
+            uses: Vec::new(),
         };
-        self.walk(refs, &accessor, Scope::Accessor, &mut walk);
-    }
-
-    /// The messages found to be formatted with the accessor's arguments, as
-    /// `message` or `message.attribute`: the ones it references, except from
-    /// inside a term that still has its own arguments.
-    // Only the build knows the types and gaps to compare.
-    #[cfg_attr(not(feature = "build"), allow(dead_code))]
-    pub(crate) fn sees_arguments(&self) -> &[String] {
-        &self.sees_arguments
+        self.follow(steps, &accessor, Sees::Accessor, &mut walk);
+        for used in walk.uses.iter().filter(|u| u.owner != accessor) {
+            if !allowed.contains(&used.variable.as_str()) {
+                self.report(not_passed(used, &accessor));
+            } else if bool_vars.contains(&used.variable.as_str()) && !used.usage.separates_bools() {
+                self.report(misused_bool(used));
+            }
+        }
+        walk.uses
     }
 
     pub(crate) fn into_violations(self) -> Vec<ContractViolation> {
@@ -669,178 +674,156 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         }
     }
 
-    fn walk(&mut self, refs: &[Ref], origin: &str, scope: Scope, walk: &mut Walk<'_>) {
-        for r in refs {
-            match r.kind {
-                RefKind::Function => {
-                    if !KNOWN_FUNCTIONS.contains(&r.name.as_str()) {
-                        self.report(ContractViolation::UnknownFunction {
-                            function: r.name.clone(),
-                            referenced_from: origin.to_string(),
+    /// Follow the `steps` of `owner`'s pattern like fluent-bundle does. `sees`
+    /// is whose arguments it sees at first; returns whose are seen afterwards.
+    fn follow(&mut self, steps: &[Step], owner: &str, mut sees: Sees, walk: &mut Walk) -> Sees {
+        for step in steps {
+            sees = match step {
+                Step::Variable { name, usage } => {
+                    if sees == Sees::Accessor {
+                        walk.uses.push(ArgumentUse {
+                            owner: owner.to_string(),
+                            variable: name.clone(),
+                            usage: usage.clone(),
                         });
                     }
+                    sees
                 }
-                // The accessor's own variables are `check_refs`' job.
-                RefKind::Variable => {
-                    let passed = walk.allowed.contains(&r.name.as_str());
-                    match scope {
-                        Scope::Accessor => {}
-                        Scope::ReferencedMessage if !passed => {
-                            self.report(ContractViolation::UnknownVariableInReference {
-                                message: walk.accessor.clone(),
-                                reference: origin.to_string(),
-                                variable: r.name.clone(),
-                            });
-                        }
-                        // Before a nested term, a term's variable is its own
-                        // argument; if missing it renders as `{$x}`, no panic.
-                        Scope::Term if r.after_term && !passed => {
-                            self.report(ContractViolation::TermVariableAfterNestedTerm {
-                                term: origin.to_string(),
-                                variable: r.name.clone(),
-                                message: walk.accessor.clone(),
-                            });
-                        }
-                        Scope::ReferencedMessage | Scope::Term => {}
+                Step::Function(name) => {
+                    if !KNOWN_FUNCTIONS.contains(&name.as_str()) {
+                        self.report(ContractViolation::UnknownFunction {
+                            function: name.clone(),
+                            referenced_from: owner.to_string(),
+                        });
                     }
+                    sees
                 }
-                RefKind::Term | RefKind::TermAttribute => {
-                    self.term(r, origin, walk);
+                Step::Message(name) => self.message(name, owner, sees, walk),
+                Step::Term {
+                    name, arguments, ..
+                } => {
+                    self.follow(arguments, owner, sees, walk);
+                    self.term(name, owner, walk);
+                    // This is where fluent-bundle forgets a term's arguments.
+                    Sees::Accessor
                 }
-                RefKind::Message => {
-                    let sees_accessor = scope != Scope::Term || r.after_term;
-                    let inner = if sees_accessor {
-                        Scope::ReferencedMessage
-                    } else {
-                        Scope::Term
-                    };
-                    self.message(r, origin, inner, walk);
-                }
-            }
-        }
-    }
-
-    fn term(&mut self, r: &Ref, origin: &str, walk: &mut Walk<'_>) {
-        let (name, attribute) = split_reference(&r.name);
-        let graph = self.graph;
-        let Some((refs, selectors)) = graph.term_refs(name, attribute) else {
-            let violation = if attribute.is_some() && graph.term_refs(name, None).is_some() {
-                ContractViolation::UnknownTermAttribute {
-                    reference: format!("-{}", r.name),
-                    referenced_from: origin.to_string(),
-                }
-            } else {
-                ContractViolation::UnknownTerm {
-                    term: name.to_string(),
-                    referenced_from: origin.to_string(),
+                Step::Select { selector, variants } => {
+                    let before = self.follow(selector, owner, sees, walk);
+                    let mut after = before;
+                    for variant in variants {
+                        // Only one variant is resolved, so a term in one
+                        // doesn't affect the others.
+                        if self.follow(variant, owner, before, walk) == Sees::Accessor {
+                            after = Sees::Accessor;
+                        }
+                    }
+                    after
                 }
             };
-            self.report(violation);
-            return;
-        };
-        let key = format!("-{}", r.name);
-        if self.enter_cycle(&key, walk) {
-            return;
         }
-        // Per accessor: whether a term is fine depends on the accessor's
-        // arguments (see `TermVariableAfterNestedTerm`).
-        if walk.visited.insert(key.clone()) {
-            walk.stack.push(key.clone());
-            self.bools(&refs, &selectors, &key, Scope::Term, walk);
-            self.walk(&refs, &key, Scope::Term, walk);
-            walk.stack.pop();
-        }
+        sees
     }
 
-    /// Check a reference to a message, resolved in the scope `inner`: the
-    /// accessor's arguments, or those of the term it's referenced from.
-    fn message(&mut self, r: &Ref, origin: &str, inner: Scope, walk: &mut Walk<'_>) {
-        let (id, attribute) = split_reference(&r.name);
+    fn term(&mut self, reference: &str, owner: &str, walk: &mut Walk) {
+        let (name, attribute) = split_reference(reference);
         let graph = self.graph;
-        let Some((refs, selectors)) = graph.message_refs(id, attribute) else {
-            let violation = if attribute.is_none() && graph.message_exists(id) {
-                ContractViolation::ReferencedMessageHasNoValue {
-                    reference: r.name.clone(),
-                    referenced_from: origin.to_string(),
-                }
-            } else {
-                ContractViolation::UnknownMessageReference {
-                    reference: r.name.clone(),
-                    referenced_from: origin.to_string(),
-                }
-            };
-            self.report(violation);
-            return;
-        };
-        if self.enter_cycle(&r.name, walk) {
-            return;
-        }
-        if walk.visited.insert(format!("{inner:?}:{}", r.name)) {
-            if inner == Scope::ReferencedMessage {
-                self.sees_arguments.push(r.name.clone());
+        let key = format!("-{reference}");
+        match graph.term_steps(name, attribute) {
+            Some(steps) => {
+                self.enter(key, &steps, Sees::Term, walk);
             }
-            self.bools(&refs, &selectors, &r.name, inner, walk);
-            walk.stack.push(r.name.clone());
-            self.walk(&refs, &r.name, inner, walk);
-            walk.stack.pop();
+            None if attribute.is_some() && graph.term_steps(name, None).is_some() => {
+                self.report(ContractViolation::UnknownTermAttribute {
+                    reference: key,
+                    referenced_from: owner.to_string(),
+                });
+            }
+            None => self.report(ContractViolation::UnknownTerm {
+                term: name.to_string(),
+                referenced_from: owner.to_string(),
+            }),
         }
     }
 
-    /// Report where the pattern of `origin` misuses one of the accessor's
-    /// Boolean arguments: as text it would render "true" or "false", and a
-    /// selector has to pick different variants for the two values.
-    fn bools(
-        &mut self,
-        refs: &[Ref],
-        selectors: &[Selector],
-        origin: &str,
-        scope: Scope,
-        walk: &Walk<'_>,
-    ) {
-        if walk.bool_vars.is_empty() {
-            return;
+    /// A referenced message sees what the pattern that references it sees.
+    fn message(&mut self, reference: &str, owner: &str, sees: Sees, walk: &mut Walk) -> Sees {
+        let (id, attribute) = split_reference(reference);
+        let graph = self.graph;
+        if let Some(steps) = graph.message_steps(id, attribute) {
+            return self.enter(reference.to_string(), &steps, sees, walk);
         }
-        // A term's own arguments apply until a nested term is resolved.
-        let sees_accessor = |after_term: bool| scope != Scope::Term || after_term;
-        let refs: Vec<Ref> = refs
-            .iter()
-            .filter(|r| sees_accessor(r.after_term))
-            .cloned()
-            .collect();
-        let selectors: Vec<Selector> = selectors
-            .iter()
-            .filter(|s| sees_accessor(s.after_term))
-            .cloned()
-            .collect();
-        let (name, attribute) = split_reference(origin);
-        for incompat in check_bools(walk.bool_vars, &refs, &selectors, Selector::separates_bools) {
-            self.report(to_violation(name, attribute, incompat));
-        }
+        self.report(if attribute.is_none() && graph.message_exists(id) {
+            ContractViolation::ReferencedMessageHasNoValue {
+                reference: reference.to_string(),
+                referenced_from: owner.to_string(),
+            }
+        } else {
+            ContractViolation::UnknownMessageReference {
+                reference: reference.to_string(),
+                referenced_from: owner.to_string(),
+            }
+        });
+        sees
     }
 
-    /// Report and return `true` if entering `key` closes a reference cycle.
-    fn enter_cycle(&mut self, key: &str, walk: &Walk<'_>) -> bool {
-        let Some(start) = walk.stack.iter().position(|k| k == key) else {
-            return false;
-        };
-        let mut cycle = walk.stack[start..].to_vec();
-        cycle.push(key.to_string());
-        self.report(ContractViolation::CyclicReference { cycle });
-        true
+    /// Follow the pattern `key`, unless that was done before or would close a
+    /// reference cycle, which is reported. Returns what is seen afterwards.
+    fn enter(&mut self, key: String, steps: &[Step], sees: Sees, walk: &mut Walk) -> Sees {
+        if let Some(start) = walk.stack.iter().position(|k| *k == key) {
+            let mut cycle = walk.stack[start..].to_vec();
+            cycle.push(key);
+            self.report(ContractViolation::CyclicReference { cycle });
+            return sees;
+        }
+        if let Some(after) = walk.followed.get(&(key.clone(), sees)) {
+            return *after;
+        }
+        walk.stack.push(key.clone());
+        let after = self.follow(steps, &key, sees, walk);
+        walk.stack.pop();
+        walk.followed.insert((key, sees), after);
+        after
     }
 }
 
-/// Whose arguments a pattern sees while walking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    /// The accessor's own pattern.
-    Accessor,
-    /// A message referenced (directly or not) from the accessor's pattern:
-    /// it sees the accessor's arguments.
-    ReferencedMessage,
-    /// A term, or anything referenced from one: its own arguments, until a
-    /// nested term is resolved.
-    Term,
+/// The violation of using a variable `accessor` doesn't pass.
+fn not_passed(used: &ArgumentUse, accessor: &str) -> ContractViolation {
+    if used.owner.starts_with('-') {
+        ContractViolation::TermVariableAfterNestedTerm {
+            term: used.owner.clone(),
+            variable: used.variable.clone(),
+            message: accessor.to_string(),
+        }
+    } else {
+        ContractViolation::UnknownVariableInReference {
+            message: accessor.to_string(),
+            reference: used.owner.clone(),
+            variable: used.variable.clone(),
+        }
+    }
+}
+
+/// The violation of using a Boolean argument as something else: as text it
+/// would render "true" or "false", and a selector has to pick different
+/// variants for the two values.
+fn misused_bool(used: &ArgumentUse) -> ContractViolation {
+    let (message, attribute) = split_reference(&used.owner);
+    let message = message.to_string();
+    let attribute = attribute.map(str::to_string);
+    let variable = used.variable.clone();
+    match &used.usage {
+        Usage::Selector { keys, .. } => ContractViolation::BoolSelectorMismatch {
+            message,
+            attribute,
+            variable,
+            found: keys.clone(),
+        },
+        Usage::Text | Usage::Number => ContractViolation::BoolReferenceOutsideSelector {
+            message,
+            attribute,
+            variable,
+        },
+    }
 }
 
 /// Split `name` or `name.attribute`.
@@ -1538,6 +1521,10 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
                 "status = { -t }\n-n = N\n-t = { -n } { m }\nm = ",
             ),
             (
+                "a term after a message with a nested term",
+                "status = { -t }\n-n = N\nhidden = { -n }\n-t = { hidden } ",
+            ),
+            (
                 "a term after a nested term",
                 "status = { -t }\n-n = N\n-t = { -n } ",
             ),
@@ -1549,50 +1536,6 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
                 assert_eq!(bool_violations(&ftl).is_empty(), differs, "{shape}: {ftl}");
             }
         }
-    }
-
-    #[test]
-    fn accepted_references_always_format() {
-        // `$on` is the accessor's argument and `$x` the term's. `m` has no term
-        // in it: one hidden there is not seen yet (#57).
-        const PIECES: [&str; 6] = [
-            "text",
-            "{ $x }",
-            "{ -n }",
-            "{ m }",
-            "{ -n(x: 2) }",
-            "{ $x ->\n    [1] { -n }\n   *[b] { $x }\n}",
-        ];
-        let mut accepted = 0;
-        let mut rejected = 0;
-        for a in PIECES {
-            for b in PIECES {
-                for c in PIECES {
-                    for m in ["M", "{ $x }", "{ $gone }"] {
-                        for call in ["{ -t }", "{ -t(x: 1) }", "{ -t(x: \"b\") }"] {
-                            let ftl = format!(
-                                "status = {call}\n-n = N{{ $x }}\nm = {m}\n-t = {a} {b} {c}\n"
-                            );
-                            let formats = render(&ftl, "on", "true").is_ok();
-                            let found = bool_violations(&ftl);
-                            if found.is_empty() {
-                                assert!(formats, "accepted, but fails to format:\n{ftl}");
-                                accepted += 1;
-                            } else {
-                                // Which variant is picked isn't known, so a
-                                // select may be rejected for the other one.
-                                assert!(
-                                    !formats || ftl.contains("->"),
-                                    "rejected, but formats:\n{ftl}\n{found:?}"
-                                );
-                                rejected += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(accepted > 100 && rejected > 100, "{accepted} {rejected}");
     }
 
     #[test]

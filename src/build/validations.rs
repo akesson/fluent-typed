@@ -4,9 +4,9 @@ use std::borrow::Cow;
 
 use crate::build::LangBundle;
 use crate::build::infer::{ById, index};
-use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType};
-use crate::contract::{PatternRefs, RefGraph, Resolver, render_elements, split_reference};
-use crate::ftl_refs::{RefsIncompat, check_refs};
+use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType, is_number_key};
+use crate::contract::{ArgumentUse, RefGraph, Resolver, render_elements, split_reference};
+use crate::ftl_refs::{RefsIncompat, Step, Usage, check_refs};
 
 /// The build's [`RefGraph`] for one locale: the references collected while
 /// parsing, so the check needs no second parse.
@@ -25,12 +25,9 @@ impl<'b> BuildGraph<'b> {
 }
 
 impl RefGraph for BuildGraph<'_> {
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
+    fn message_steps(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>> {
         let m = self.by_id.get(&(message, attribute))?;
-        Some((
-            Cow::Borrowed(m.pattern_refs.as_slice()),
-            Cow::Borrowed(m.selectors.as_slice()),
-        ))
+        Some(Cow::Borrowed(m.steps.as_slice()))
     }
 
     fn message_exists(&self, message: &str) -> bool {
@@ -38,15 +35,12 @@ impl RefGraph for BuildGraph<'_> {
         self.lang.messages.iter().any(|m| m.id.message == message)
     }
 
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
-        let (refs, selectors) = match attribute {
-            Some(a) => self.lang.term_refs.get(&format!("{name}.{a}"))?,
-            None => self.lang.term_refs.get(name)?,
+    fn term_steps(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Step]>> {
+        let steps = match attribute {
+            Some(a) => self.lang.term_steps.get(&format!("{name}.{a}"))?,
+            None => self.lang.term_steps.get(name)?,
         };
-        Some((
-            Cow::Borrowed(refs.as_slice()),
-            Cow::Borrowed(selectors.as_slice()),
-        ))
+        Some(Cow::Borrowed(steps.as_slice()))
     }
 }
 
@@ -231,21 +225,21 @@ fn unresolved_references(
             continue; // missing messages are reported by the caller
         };
         let mut resolver = Resolver::new(graph);
-        resolver.check(
+        let uses = resolver.check(
             &id.message,
             id.attribute.as_deref(),
-            &translation.pattern_refs,
+            &translation.steps,
             // `(Element)` variables aren't among these: they are never passed.
             &contract.vars,
             &contract.bool_vars,
         );
-        let clashes = argument_clashes(msg, resolver.sees_arguments(), graph, default_by_id);
+        let clashes = argument_clashes(msg, &uses, graph, default_by_id);
         let violations = resolver.into_violations();
         if violations.is_empty() {
             if !clashes.is_empty() {
                 warnings.push(format!(
-                    "{}: {id} is not generated — the '{}' translation references messages \
-                     that can't share its arguments: {}",
+                    "{}: {id} is not generated — the '{}' translation can't use its \
+                     arguments: {}",
                     translation.location(),
                     graph.lang.language_id,
                     clashes.join("; "),
@@ -265,75 +259,96 @@ fn unresolved_references(
     warnings
 }
 
-/// Where the inferred arguments of `msg` don't fit the messages in `referenced`,
-/// which one locale's translation (`graph`) formats with them.
-/// `infer_arguments` did this for the messages the default locale's message
-/// references; a translation can reference others, as can a term.
+/// Where the inferred arguments of `msg` don't fit what one locale's
+/// translation (`graph`) does with them, in `uses`. `infer_arguments` compared
+/// the messages the default locale's message references; this covers every
+/// pattern that sees the arguments, in any locale.
 ///
-/// The message's own variables are left out, as in `infer_arguments`.
+/// The message's own variables are left out, as in `infer_arguments`. Boolean
+/// arguments are checked by the [`Resolver`], which knows their type too.
 fn argument_clashes(
     msg: &Message,
-    referenced: &[String],
+    uses: &[ArgumentUse],
     graph: &BuildGraph,
     default_by_id: &ById,
 ) -> Vec<String> {
     let mut clashes = Vec::new();
-    for name in referenced {
-        let key = split_reference(name);
-        let Some(translated) = graph.by_id.get(&key) else {
+    for used in uses {
+        let Some(arg) = msg.variables.iter().find(|v| v.id == used.variable) else {
             continue;
         };
+        if msg.uses_variable(&arg.id) {
+            continue;
+        }
         // The default locale decides the types and gaps, if it has the message.
+        let key = split_reference(&used.owner);
         let source = default_by_id.get(&key);
-        for arg in &msg.variables {
-            if msg.uses_variable(&arg.id) || !translated.uses_variable(&arg.id) {
-                continue;
-            }
-            if let Some(source) = source
-                && source.has_gap(&arg.id)
-            {
-                clashes.push(format!(
-                    "${} is (Element) in {} but an argument of {}",
-                    arg.id,
-                    source.describe(),
-                    msg.describe(),
-                ));
-            }
-            let needed = source.and_then(|s| {
-                let var = s.variables.iter().find(|v| v.id == arg.id)?;
-                Some((var, s))
-            });
-            if let Some((needed, source)) = needed
-                && needed.typ != VarType::Any
-                && needed.typ != arg.typ
-            {
-                let typ = match arg.typ {
-                    VarType::Any => "untyped".to_string(),
-                    typ => format!("({typ:?})"),
-                };
-                clashes.push(format!(
-                    "${} is ({:?}) in {} but {typ} in {}",
-                    arg.id,
-                    needed.typ,
-                    source.describe(),
-                    msg.describe(),
-                ));
-            } else if translated.numbers.contains(&arg.id)
-                && !matches!(arg.typ, VarType::Number | VarType::Any)
-            {
-                // Fluent shows a string as `NUMBER()` there, or always picks
-                // the selector's default. An untyped argument can be a number.
-                clashes.push(format!(
-                    "${} is used as a number in {} but is ({:?}) in {}",
-                    arg.id,
-                    translated.describe(),
-                    arg.typ,
-                    msg.describe(),
-                ));
-            }
+        let needed = source.and_then(|s| s.variables.iter().find(|v| v.id == arg.id));
+        let owner = match graph.by_id.get(&key) {
+            Some(message) => message.describe(),
+            None => format!("term '{}'", used.owner),
+        };
+
+        let clash = if let Some(source) = source
+            && source.has_gap(&arg.id)
+        {
+            format!(
+                "${} is (Element) in {} but an argument of {}",
+                arg.id,
+                source.describe(),
+                msg.describe(),
+            )
+        } else if let (Some(source), Some(needed)) = (source, needed)
+            && needed.typ != VarType::Any
+            && needed.typ != arg.typ
+        {
+            let typ = match arg.typ {
+                VarType::Any => "untyped".to_string(),
+                typ => format!("({typ:?})"),
+            };
+            format!(
+                "${} is ({:?}) in {} but {typ} in {}",
+                arg.id,
+                needed.typ,
+                source.describe(),
+                msg.describe(),
+            )
+        } else if let Some(misuse) = misuse(arg.typ, &used.usage) {
+            format!(
+                "${} {misuse} in {owner} but is ({:?}) in {}",
+                arg.id,
+                arg.typ,
+                msg.describe(),
+            )
+        } else {
+            continue;
+        };
+        if !clashes.contains(&clash) {
+            clashes.push(clash);
         }
     }
     clashes
+}
+
+/// How `usage` misuses an argument of the type `typ`, giving a wrong text but
+/// no error: `NUMBER()` shows a string as `NUMBER()`, and a selector whose keys
+/// the argument can't match always picks its default.
+fn misuse(typ: VarType, usage: &Usage) -> Option<&'static str> {
+    match (typ, usage) {
+        (VarType::String, Usage::Number) => Some("is used as a number"),
+        (VarType::String, Usage::Selector { keys, .. })
+            if keys.iter().all(|key| is_number_key(key)) =>
+        {
+            Some("is used as a number")
+        }
+        (VarType::Number, Usage::Selector { keys, .. })
+            if !keys.iter().any(|key| is_number_key(key)) =>
+        {
+            Some("selects by text")
+        }
+        // An untyped argument can be a string or a number.
+        _ => None,
+    }
 }
 
 /// Warn about messages that exist in non-default locales but are absent from

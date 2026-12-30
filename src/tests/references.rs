@@ -1,0 +1,330 @@
+//! The reference checks against what fluent-bundle renders, for generated
+//! combinations of messages and terms that reference each other.
+//!
+//! The checks follow which patterns see the accessor's arguments. Fluent's
+//! rules for that are easy to get wrong for a route nobody thought of, so
+//! these tests don't list routes: they generate them.
+
+use crate::build::typed::{Id, VarType};
+use crate::build::{Analyzed, LangBundle};
+use crate::prelude::{FluentArgs, FluentValue, L10nBundle, MessageContract};
+use crate::{L10nError, validate_ftl};
+
+/// A small deterministic generator (xorshift), so a failure is reproducible.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % n
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+/// What the generated patterns are made of.
+struct Pieces {
+    /// Everything but references to other entries.
+    leaves: &'static [&'static str],
+    /// The arguments terms are called with.
+    calls: &'static [&'static str],
+    /// The variable of selects that have references in their variants. Which
+    /// variant is picked isn't known when checking, so with these a message can
+    /// be rejected for a variant that isn't used.
+    nested_selects: Option<&'static str>,
+}
+
+/// How many cases each test generates.
+const SAMPLES: usize = 2000;
+
+const ENTRIES: usize = 5;
+
+/// `status`, preceded by [`ENTRIES`] messages and terms it may reference.
+fn generate(rng: &mut Rng, pieces: &Pieces, status_leaves: bool) -> String {
+    loop {
+        let ftl = generate_any(rng, pieces, status_leaves);
+        if !is_too_large(&ftl) {
+            return ftl;
+        }
+    }
+}
+
+/// fluent-bundle gives up after 100 placeables, whatever they are.
+fn is_too_large(ftl: &str) -> bool {
+    ["on", "n"].iter().any(|name| {
+        let rendered = render(ftl, name, "true".into());
+        format!("{rendered:?}").contains("TooManyPlaceables")
+    })
+}
+
+/// Each entry references only later ones, so there are no cycles.
+fn generate_any(rng: &mut Rng, pieces: &Pieces, status_leaves: bool) -> String {
+    let is_term: Vec<bool> = (0..ENTRIES).map(|_| rng.below(2) == 0).collect();
+    let mut ftl = String::new();
+    for i in 0..ENTRIES {
+        let value = pattern(rng, pieces, &is_term, i + 1, true);
+        if is_term[i] {
+            ftl.push_str(&format!("-t{i} = {value}\n    .a = y\n"));
+        } else {
+            let attribute = pattern(rng, pieces, &is_term, i + 1, true);
+            ftl.push_str(&format!("m{i} = {value}\n    .a = {attribute}\n"));
+        }
+    }
+    let status = pattern(rng, pieces, &is_term, 0, status_leaves);
+    ftl.push_str(&format!("status = {status}\n"));
+    ftl
+}
+
+/// One to three pieces, referencing entries from `first` on.
+fn pattern(rng: &mut Rng, pieces: &Pieces, is_term: &[bool], first: usize, leaves: bool) -> String {
+    let count = 1 + rng.below(3);
+    let parts: Vec<String> = (0..count)
+        .map(|_| {
+            let left = is_term.len() - first;
+            if left == 0 || (leaves && rng.below(5) < 2) {
+                return if leaves {
+                    rng.pick(pieces.leaves).to_string()
+                } else {
+                    "text".to_string()
+                };
+            }
+            if let Some(var) = pieces.nested_selects
+                && rng.below(4) == 0
+            {
+                let a = pattern(rng, pieces, is_term, first + 1, leaves);
+                let b = pattern(rng, pieces, is_term, first + 1, leaves);
+                return format!("{{ ${var} ->\n    [true] {a}\n   *[false] {b}\n}}");
+            }
+            let i = first + rng.below(left);
+            if !is_term[i] {
+                return format!("{{ m{i}{} }}", rng.pick(&["", "", ".a"]));
+            }
+            match rng.below(6) {
+                0 => format!("{{ -t{i}.a ->\n    [x] X\n   *[y] Y\n}}"),
+                // A term in the arguments is resolved first.
+                1 => format!("{{ -t{i}(-t{i}) }}"),
+                _ => format!("{{ -t{i}{} }}", rng.pick(pieces.calls)),
+            }
+        })
+        .collect();
+    parts.join(" ")
+}
+
+fn render(ftl: &str, name: &'static str, value: FluentValue<'static>) -> Result<String, L10nError> {
+    let mut args = FluentArgs::new();
+    args.set(name, value);
+    L10nBundle::new_without_isolation("en", ftl)
+        .unwrap()
+        .msg("status", Some(args))
+}
+
+/// Whether both values of the `(Bool)` argument `$on` give a proper text.
+fn bool_is_fine(ftl: &str) -> bool {
+    ["true", "false"].iter().all(|on| {
+        render(ftl, "on", (*on).into()).is_ok_and(|s| !s.contains("true") && !s.contains("false"))
+    })
+}
+
+fn bool_is_accepted(ftl: &str) -> bool {
+    let contract = MessageContract {
+        message: "status",
+        attribute: None,
+        vars: &["on"],
+        bool_vars: &["on"],
+        elements: &[],
+    };
+    match validate_ftl(ftl.as_bytes(), &[contract]) {
+        Ok(()) => true,
+        Err(L10nError::Validation { .. }) => false,
+        Err(other) => panic!("{other:?}\n{ftl}"),
+    }
+}
+
+const BOOL_LEAVES: &[&str] = &[
+    "text",
+    "{ $x }",
+    "{ $on }",
+    "{ $on ->\n    [true] yes\n   *[false] no\n}",
+    "{ $on ->\n    [true] yes\n   *[false] no\n}",
+];
+const BOOL_CALLS: &[&str] = &["", "(x: 1)", "(on: \"own\")", "(on: 7, x: \"own\")"];
+
+#[test]
+fn a_translation_is_accepted_exactly_when_it_renders_well() {
+    let pieces = Pieces {
+        leaves: BOOL_LEAVES,
+        calls: BOOL_CALLS,
+        nested_selects: None,
+    };
+    let mut rng = Rng(1);
+    let mut counts = [0, 0];
+    for _ in 0..SAMPLES {
+        let ftl = generate(&mut rng, &pieces, true);
+        let accepted = bool_is_accepted(&ftl);
+        assert_eq!(accepted, bool_is_fine(&ftl), "accepted: {accepted}\n{ftl}");
+        counts[usize::from(accepted)] += 1;
+    }
+    assert!(counts.iter().all(|n| *n > SAMPLES / 20), "{counts:?}");
+}
+
+#[test]
+fn an_accepted_translation_with_nested_selects_renders_well() {
+    let mut accepted = 0;
+    for var in ["on", "x"] {
+        let pieces = Pieces {
+            leaves: BOOL_LEAVES,
+            calls: BOOL_CALLS,
+            nested_selects: Some(var),
+        };
+        let mut rng = Rng(2);
+        for _ in 0..SAMPLES {
+            let ftl = generate(&mut rng, &pieces, true);
+            if bool_is_accepted(&ftl) {
+                accepted += 1;
+                assert!(bool_is_fine(&ftl), "{ftl}");
+            }
+        }
+    }
+    assert!(accepted > SAMPLES / 10, "{accepted}");
+}
+
+const TYPED: Pieces = Pieces {
+    leaves: &[
+        "text",
+        "{ $n }",
+        "{ $n }",
+        "{ NUMBER($n) }",
+        "{ $n ->\n    [1] P\n   *[other] Q\n}",
+        "{ NUMBER($n) ->\n    [one] P\n   *[other] Q\n}",
+        "{ $n ->\n    [word] P\n   *[thing] Q\n}",
+    ],
+    calls: &["", "(n: 7)", "(n: \"own\")"],
+    nested_selects: None,
+};
+
+/// Whether an argument `$n` of the type `typ` gives a proper text.
+fn typed_is_fine(ftl: &str, typ: VarType) -> bool {
+    let value = |v: &'static str| render(ftl, "n", v.into()).map(|s| s.replace(v, "V"));
+    match typ {
+        // Anything that needs a number renders differently for a string.
+        VarType::String => match (render(ftl, "n", 1.into()), render(ftl, "n", "1".into())) {
+            (Ok(number), Ok(string)) => number == string,
+            _ => false,
+        },
+        // Anything that needs a string renders differently for the right one.
+        VarType::Number => match (value("word"), value("zzz")) {
+            (Ok(word), Ok(other)) => word == other,
+            _ => false,
+        },
+        VarType::Any | VarType::Bool => panic!("not tested"),
+    }
+}
+
+#[test]
+fn a_translation_gets_an_accessor_exactly_when_it_fits_the_inferred_type() {
+    let mut rng = Rng(3);
+    let mut counts = [0, 0];
+    for i in 0..SAMPLES {
+        let typ = [VarType::String, VarType::Number][i % 2];
+        let en = format!("# $n ({typ:?})\na = {{ $n }}\nstatus = {{ a }}\n");
+        let fr = generate(&mut rng, &TYPED, true);
+        let langs = [
+            LangBundle::from_ftl(&en, "en.ftl", "en", true).unwrap(),
+            LangBundle::from_ftl(&fr, "fr.ftl", "fr", true).unwrap(),
+        ];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        let generated = analyzed.common.contains(&Id::new_msg("status"));
+        assert_eq!(
+            generated,
+            typed_is_fine(&fr, typ),
+            "({typ:?}) generated: {generated}\n{fr}\n{:?}",
+            analyzed.warnings
+        );
+        counts[usize::from(generated)] += 1;
+    }
+    assert!(counts.iter().all(|n| *n > SAMPLES / 20), "{counts:?}");
+}
+
+#[test]
+fn an_accessor_of_the_default_locale_fits_its_inferred_type() {
+    let mut rng = Rng(4);
+    let mut generated = 0;
+    for i in 0..SAMPLES {
+        let typ = ["String", "Number"][i % 2];
+        // `status` doesn't use `$n` itself, so its type is inferred.
+        let rest = generate(&mut rng, &TYPED, false).replace("status = ", "status = { a } ");
+        let ftl = format!("# $n ({typ})\na = {{ $n }}\n{rest}");
+        if is_too_large(&ftl) {
+            continue;
+        }
+        let langs = [LangBundle::from_ftl(&ftl, "en.ftl", "en", true).unwrap()];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        if analyzed.common.contains(&Id::new_msg("status")) {
+            let messages = &langs[0].messages;
+            let status = messages.iter().find(|m| m.id.message == "status").unwrap();
+            assert!(typed_is_fine(&ftl, status.variables[0].typ), "{ftl}");
+            generated += 1;
+        }
+    }
+    assert!(generated > SAMPLES / 20, "{generated}");
+}
+
+/// The analysis of `status`: whether it's generated, and the warnings.
+fn analyze(sources: &[(&str, &str)]) -> (bool, Vec<String>) {
+    let langs: Vec<LangBundle> = sources
+        .iter()
+        .map(|(lang, ftl)| LangBundle::from_ftl(ftl, &format!("{lang}.ftl"), lang, true).unwrap())
+        .collect();
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    let generated = analyzed.common.contains(&Id::new_msg("status"));
+    (generated, analyzed.warnings)
+}
+
+#[test]
+fn a_translations_own_use_must_fit_the_inferred_type() {
+    let en = "# $n (String)\na = { $n }\nstatus = { a }\n";
+    let (generated, warnings) =
+        analyze(&[("en", en), ("fr", "a = { $n }\nstatus = { NUMBER($n) }\n")]);
+    assert!(!generated);
+    assert_eq!(
+        warnings,
+        [
+            "fr.ftl:2: message 'status' is not generated — the 'fr' translation can't use \
+             its arguments: $n is used as a number in message 'status' (fr.ftl:2) but is \
+             (String) in message 'status' (en.ftl:3)"
+        ]
+    );
+}
+
+#[test]
+fn a_term_after_a_nested_term_must_fit_the_inferred_type() {
+    let ftl = "# $n (String)\na = { $n }\n-n = N\n-t = { -n } { NUMBER($n) }\n\
+               status = { a } { -t }\n";
+    let (generated, warnings) = analyze(&[("en", ftl)]);
+    assert!(!generated);
+    assert_eq!(
+        warnings,
+        [
+            "en.ftl:5: message 'status' is not generated — the 'en' translation can't use \
+             its arguments: $n is used as a number in term '-t' but is (String) in message \
+             'status' (en.ftl:5)"
+        ]
+    );
+}
+
+#[test]
+fn a_nested_term_hidden_in_a_message_is_found() {
+    // #57: resolving `-n` through `m` also makes `-t` lose its arguments.
+    let ftl = "status = { -t(on: 1, x: 1) }\n-n = N\nm = { -n }\n";
+    assert!(bool_is_accepted(&format!("{ftl}-t = {{ $x }} {{ m }}\n")));
+    for after in ["{ $x }", "{ $on }", "{ z }"] {
+        assert!(
+            !bool_is_accepted(&format!("{ftl}z = {{ $x }}\n-t = {{ m }} {after}\n")),
+            "{after}"
+        );
+    }
+}

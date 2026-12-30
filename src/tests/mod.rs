@@ -2,6 +2,7 @@ mod ast;
 mod complex;
 mod r#gen;
 mod lint;
+mod references;
 mod runtime;
 
 use std::fs;

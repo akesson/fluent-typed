@@ -58,31 +58,25 @@ fn typed() {
                 Ref {
                     name: "num".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
                 Ref {
                     name: "provider".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
                 Ref {
                     name: "icon".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
                 Ref {
                     name: "privacy-link".to_string(),
                     kind: RefKind::Term,
-                    after_term: false,
                 },
             ],
             selectors: vec![Selector {
-                after_term: false,
                 variable: "provider".to_string(),
-                default: 1,
                 keys: vec!["google".to_string(), "other".to_string()],
             }],
-            numbers: vec![],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

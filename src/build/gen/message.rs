@@ -392,7 +392,7 @@ mod tests {
             elements: vec![],
             pattern_refs: vec![],
             selectors: vec![],
-            numbers: vec![],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

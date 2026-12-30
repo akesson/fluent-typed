@@ -104,8 +104,9 @@ Argument *types* aren't checked at runtime (see above). Two other mistakes give
 wrong text, but no panic:
 
 - A term that uses a variable its caller doesn't pass, such as `-brand = Acme { $x }`
-  used as `{ -brand }`, renders as `Acme {$x}`. (After a nested term reference the
+  used as `{ -brand }`, renders as `Acme {$x}`. (After a reference to another term the
   same mistake would panic, and that case *is* rejected.)
-- A message that references one the default locale's version doesn't, where the same
-  variable has another type or is an `(Element)`. The contract doesn't record this, so
-  only the build catches it.
+- A translation that needs another type for an argument than the default locale, such as
+  `NUMBER($name)` for a `(String)`, or that references a message where it is an
+  `(Element)`. The contract doesn't record this. The build does catch it for arguments
+  that come from a referenced message.

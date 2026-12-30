@@ -67,16 +67,14 @@ fn typed() {
                 Ref {
                     name: "NUMBER".to_string(),
                     kind: RefKind::Function,
-                    after_term: false,
                 },
                 Ref {
                     name: "ratio".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
             ],
             selectors: vec![],
-            numbers: vec!["ratio".to_string()],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,
@@ -110,7 +108,6 @@ your-rank = { NUMBER($pos, type: "ordinal") ->
     let pos_ref = || Ref {
         name: "pos".to_string(),
         kind: RefKind::Variable,
-        after_term: false,
     };
     assert_eq!(
         message,
@@ -127,7 +124,6 @@ your-rank = { NUMBER($pos, type: "ordinal") ->
                 Ref {
                     name: "NUMBER".to_string(),
                     kind: RefKind::Function,
-                    after_term: false,
                 },
                 pos_ref(),
                 pos_ref(),
@@ -136,7 +132,7 @@ your-rank = { NUMBER($pos, type: "ordinal") ->
                 pos_ref(),
             ],
             selectors: vec![],
-            numbers: vec!["pos".to_string()],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,
@@ -178,21 +174,17 @@ status = { $state ->
                 Ref {
                     name: "state".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
                 Ref {
                     name: "detail".to_string(),
                     kind: RefKind::Variable,
-                    after_term: false,
                 },
             ],
             selectors: vec![Selector {
-                after_term: false,
                 variable: "state".to_string(),
-                default: 1,
                 keys: vec!["active".to_string(), "inactive".to_string()],
             }],
-            numbers: vec![],
+            steps: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

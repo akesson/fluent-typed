@@ -1213,8 +1213,8 @@ fn an_element_gap_reached_through_a_term_is_not_filled() {
     assert_eq!(
         analyzed.warnings,
         [
-            "en.ftl:6: message 'status' is not generated — the 'en' translation references \
-             messages that can't share its arguments: $icon is (Element) in message 'notice' \
+            "en.ftl:6: message 'status' is not generated — the 'en' translation can't use \
+             its arguments: $icon is (Element) in message 'notice' \
              (en.ftl:2) but an argument of message 'status' (en.ftl:6)"
         ],
     );
@@ -1238,8 +1238,8 @@ fn a_translations_own_references_must_fit_the_inferred_arguments() {
     assert_eq!(
         warnings,
         [
-            "fr.ftl:3: message 'status' is not generated — the 'fr' translation references \
-             messages that can't share its arguments: $icon is (Element) in message 'notice' \
+            "fr.ftl:3: message 'status' is not generated — the 'fr' translation can't use \
+             its arguments: $icon is (Element) in message 'notice' \
              (en.ftl:2) but an argument of message 'status' (en.ftl:4)"
         ],
     );
@@ -1284,8 +1284,8 @@ fn a_helper_only_a_translation_has_must_fit_the_inferred_arguments() {
     assert!(!analyzed.common.contains(&Id::new_msg("status")));
     assert!(
         analyzed.warnings.contains(
-            &"fr.ftl:3: message 'status' is not generated — the 'fr' translation references \
-              messages that can't share its arguments: $n is used as a number in message \
+            &"fr.ftl:3: message 'status' is not generated — the 'fr' translation can't use \
+              its arguments: $n is used as a number in message \
               'extra' (fr.ftl:2) but is (String) in message 'status' (en.ftl:3)"
                 .to_string()
         ),
