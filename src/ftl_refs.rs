@@ -97,15 +97,16 @@ pub enum Usage {
 }
 
 impl Usage {
-    /// Whether this is a selector where the two values of a Boolean argument
-    /// pick different variants. One key is enough, unless it's the default's:
-    /// that variant is also what the other value picks.
-    pub fn separates_bools(&self) -> bool {
+    /// Whether a Boolean argument can be used like this: only in a selector,
+    /// where its two values pick different variants. One key is enough, unless
+    /// it's the default's: that variant is also what the other value picks.
+    pub fn suits_bool(&self) -> bool {
         let Self::Selector { keys, default } = self else {
             return false;
         };
         let picked = |value: &str| keys.iter().position(|k| k == value).unwrap_or(*default);
-        picked("true") != picked("false")
+        // With only a default, no distinction is meant.
+        keys.len() == 1 || picked("true") != picked("false")
     }
 }
 

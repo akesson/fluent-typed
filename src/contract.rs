@@ -657,7 +657,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         for used in walk.uses.iter().filter(|u| u.owner != accessor) {
             if !allowed.contains(&used.variable.as_str()) {
                 self.report(not_passed(used, &accessor));
-            } else if bool_vars.contains(&used.variable.as_str()) && !used.usage.separates_bools() {
+            } else if bool_vars.contains(&used.variable.as_str()) && !used.usage.suits_bool() {
                 self.report(misused_bool(used));
             }
         }
@@ -805,7 +805,7 @@ fn not_passed(used: &ArgumentUse, accessor: &str) -> ContractViolation {
 
 /// The violation of using a Boolean argument as something else: as text it
 /// would render "true" or "false", and a selector has to pick different
-/// variants for the two values.
+/// variants for the two values (see [`Usage::suits_bool`]).
 fn misused_bool(used: &ArgumentUse) -> ContractViolation {
     let (message, attribute) = split_reference(&used.owner);
     let message = message.to_string();
@@ -1533,7 +1533,13 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
                 let ftl = format!("{before}{select}\n");
                 let differs =
                     render(&ftl, "on", "true").unwrap() != render(&ftl, "on", "false").unwrap();
-                assert_eq!(bool_violations(&ftl).is_empty(), differs, "{shape}: {ftl}");
+                // With only a default, no distinction is meant.
+                let single = select.matches('[').count() == 1;
+                assert_eq!(
+                    bool_violations(&ftl).is_empty(),
+                    single || differs,
+                    "{shape}: {ftl}"
+                );
             }
         }
     }

@@ -328,3 +328,110 @@ fn a_nested_term_hidden_in_a_message_is_found() {
         );
     }
 }
+
+/// Every selector on `$n` with one to three of `keys`, repeats included, and
+/// every choice of default. Each variant has its own text.
+fn selectors(keys: &[&str]) -> Vec<String> {
+    let mut key_lists: Vec<Vec<&str>> = vec![vec![]];
+    let mut found = Vec::new();
+    for _ in 0..3 {
+        key_lists = key_lists
+            .iter()
+            .flat_map(|list| keys.iter().map(|key| [list.as_slice(), &[*key]].concat()))
+            .collect();
+        for list in &key_lists {
+            for default in 0..list.len() {
+                let variants: String = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let star = if i == default { "*" } else { "" };
+                        format!("    {star}[{key}] V{i}\n")
+                    })
+                    .collect();
+                found.push(format!("{{ $n ->\n{variants}}}"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_selector_is_accepted_exactly_when_its_argument_can_pick_more_than_the_default() {
+    // The plural categories are for numbers, so they're not among the strings.
+    let types: [(&str, Vec<FluentValue>); 3] = [
+        (
+            "String",
+            vec!["male".into(), "true".into(), "false".into(), "?".into()],
+        ),
+        ("Number", vec![1.into(), 5.into()]),
+        ("Bool", vec!["true".into(), "false".into()]),
+    ];
+    for select in selectors(&["male", "true", "false", "1", "other"]) {
+        let single = select.matches('[').count() == 1;
+        let fr = format!("extra = {select}\nstatus = {{ extra }}\n");
+        for (typ, values) in &types {
+            let en = match *typ {
+                "Bool" => "# $n (Bool)\na = { $n ->\n    [true] y\n   *[false] n\n}\n".to_string(),
+                _ => format!("# $n ({typ})\na = {{ $n }}\n"),
+            };
+            let shown: Vec<String> = values
+                .iter()
+                .map(|value| render(&fr, "n", value.clone()).unwrap())
+                .collect();
+            let differs = shown.iter().any(|text| *text != shown[0]);
+            // With only a default, the translation needs no distinction.
+            let (generated, warnings) =
+                analyze(&[("en", &format!("{en}status = {{ a }}\n")), ("fr", &fr)]);
+            assert_eq!(generated, single || differs, "({typ})\n{fr}\n{warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn a_translation_may_leave_out_a_distinction() {
+    let (generated, warnings) = analyze(&[
+        (
+            "en",
+            "# $g (String)\nowner = { $g ->\n    [male] his\n   *[other] their\n}\n\
+             status = { owner } book\n",
+        ),
+        (
+            "fr",
+            "owner = { $g ->\n   *[other] son\n}\nstatus = { owner } livre\n",
+        ),
+    ]);
+    assert!(generated && warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn only_the_first_of_duplicate_definitions_counts() {
+    let mut rng = Rng(5);
+    let mut counts = [0, 0];
+    for _ in 0..SAMPLES {
+        // Unused later definitions change nothing, whatever they are.
+        let head = "# $n (String)\na = { $n }\n";
+        let first = generate(&mut rng, &TYPED, false).replace("status = ", "status = { a } ");
+        let later = generate(&mut rng, &TYPED, true);
+        let status = |ftl: &str| {
+            let langs = [LangBundle::from_ftl(ftl, "en.ftl", "en", false).unwrap()];
+            let analyzed = Analyzed::from(&langs, &langs[0]);
+            let warned = analyzed
+                .warnings
+                .iter()
+                .filter(|w| w.contains("message 'status' is not generated"))
+                .count();
+            (analyzed.common.contains(&Id::new_msg("status")), warned)
+        };
+        // Entries that only `later` defines aren't referenced from `first`.
+        let alone = status(&format!("{head}{first}"));
+        assert_eq!(alone.1, usize::from(!alone.0), "{first}");
+        assert_eq!(
+            status(&format!("{head}{first}{later}")),
+            alone,
+            "{first}\n{later}"
+        );
+        counts[usize::from(alone.0)] += 1;
+    }
+    assert!(counts.iter().all(|n| *n > SAMPLES / 20), "{counts:?}");
+}

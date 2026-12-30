@@ -125,6 +125,10 @@ impl Analyzed {
 
         for msg in &default.messages {
             let id = &msg.id;
+            // Only the first definition of a duplicated key is generated.
+            if !std::ptr::eq(default_by_id[&id.key()], msg) {
+                continue;
+            }
             let contract = Contract::of(msg);
             let mut missing_in: Vec<&str> = Vec::new();
             let mut compatible = true;
@@ -331,24 +335,28 @@ fn argument_clashes(
 }
 
 /// How `usage` misuses an argument of the type `typ`, giving a wrong text but
-/// no error: `NUMBER()` shows a string as `NUMBER()`, and a selector whose keys
-/// the argument can't match always picks its default.
+/// no error: `NUMBER()` shows a string as `NUMBER()`, and a selector always
+/// picks its default if the argument can't match another key.
 fn misuse(typ: VarType, usage: &Usage) -> Option<&'static str> {
-    match (typ, usage) {
-        (VarType::String, Usage::Number) => Some("is used as a number"),
-        (VarType::String, Usage::Selector { keys, .. })
-            if keys.iter().all(|key| is_number_key(key)) =>
-        {
-            Some("is used as a number")
+    let (by_number, misuse) = match typ {
+        VarType::String => (false, "is used as a number"),
+        VarType::Number => (true, "selects by text"),
+        // An untyped argument can be either.
+        VarType::Any | VarType::Bool => return None,
+    };
+    let fits = match usage {
+        Usage::Text => true,
+        Usage::Number => by_number,
+        // With only a default, no distinction is meant. Of two variants with
+        // the same key, the first is picked.
+        Usage::Selector { keys, default } => {
+            keys.len() == 1
+                || keys.iter().enumerate().any(|(i, key)| {
+                    i != *default && is_number_key(key) == by_number && !keys[..i].contains(key)
+                })
         }
-        (VarType::Number, Usage::Selector { keys, .. })
-            if !keys.iter().any(|key| is_number_key(key)) =>
-        {
-            Some("selects by text")
-        }
-        // An untyped argument can be a string or a number.
-        _ => None,
-    }
+    };
+    (!fits).then_some(misuse)
 }
 
 /// Warn about messages that exist in non-default locales but are absent from
