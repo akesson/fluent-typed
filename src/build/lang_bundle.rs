@@ -41,27 +41,15 @@ pub struct LangBundle {
 
 impl LangBundle {
     #[cfg(any(test, feature = "bench-internals"))]
-    pub fn from_ftl(
-        ftl: &str,
-        name: &str,
-        lang: &str,
-        deny_duplicate_keys: bool,
-    ) -> Result<Self, BuildError> {
+    pub fn from_ftl(ftl: &str, name: &str, lang: &str) -> Result<Self, BuildError> {
         let path = PathBuf::from(name);
         let ast = parse_ftl(ftl, &path)?;
         let lines = LineIndex::new(ftl);
         let mut seen = SeenIds::default();
         let mut errors = Vec::new();
         let mut term_steps = HashMap::new();
-        let mut messages = to_messages(
-            &ast,
-            deny_duplicate_keys,
-            &mut seen,
-            &mut term_steps,
-            &path,
-            &lines,
-            &mut errors,
-        );
+        let mut messages =
+            to_messages(&ast, &mut seen, &mut term_steps, &path, &lines, &mut errors);
         if !errors.is_empty() {
             return Err(BuildError::collapse(errors));
         }
@@ -80,11 +68,7 @@ impl LangBundle {
     /// Load every `.ftl` file of one locale folder. Parse errors, unreadable
     /// files and duplicate keys are *collected* across all files rather than
     /// failing on the first, so a single rebuild surfaces them all.
-    pub fn from_folder(
-        folder: &Path,
-        lang: &str,
-        deny_duplicate_keys: bool,
-    ) -> Result<Self, Vec<BuildError>> {
+    pub fn from_folder(folder: &Path, lang: &str) -> Result<Self, Vec<BuildError>> {
         let mut bundle = LangBundle {
             language_name: None,
             language_id: lang.to_string(),
@@ -146,7 +130,6 @@ impl LangBundle {
 
             let messages = to_messages(
                 &ast,
-                deny_duplicate_keys,
                 &mut seen,
                 &mut bundle.term_steps,
                 &path,
@@ -214,20 +197,17 @@ fn format_parse_error(ftl: &str, lines: &LineIndex, path: &Path, error: &ParserE
     out
 }
 
-/// Cross-file bookkeeping for one locale's parse pass. Tracks every message
-/// id (with attribute, for duplicate-message detection), and every term and
-/// message bare name (for term/message collision detection across resource
-/// files of the same locale).
+/// Cross-file bookkeeping for one locale's parse pass: where every term and
+/// message was first defined, to detect duplicates and names used for both.
 #[derive(Default)]
 struct SeenIds {
-    messages: HashMap<String, (PathBuf, usize)>,
     term_names: HashMap<String, (PathBuf, usize)>,
     message_names: HashMap<String, (PathBuf, usize)>,
 }
 
-/// Parse the messages of one resource file. Duplicate keys are pushed onto
-/// `errors` (and the duplicate is skipped) rather than aborting, so every
-/// duplicate in the locale is reported.
+/// Parse the messages of one resource file. Duplicate definitions, which
+/// fluent-bundle refuses to load, are pushed onto `errors` rather than aborting,
+/// so every one in the locale is reported.
 ///
 /// `seen.term_names` and `seen.message_names` track the bare names seen across
 /// every file of the locale so far, so a term and message that share a name
@@ -236,7 +216,6 @@ struct SeenIds {
 /// would crash at resource-load time.
 fn to_messages(
     ast: &Resource<&str>,
-    deny_duplicate_keys: bool,
     seen: &mut SeenIds,
     term_steps: &mut HashMap<String, Vec<Step>>,
     path: &Path,
@@ -244,11 +223,22 @@ fn to_messages(
     errors: &mut Vec<BuildError>,
 ) -> Vec<Message> {
     let file = path.display().to_string();
-    let mut messages = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    let duplicate = |key: String, first: &(PathBuf, usize), line: usize| BuildError::DuplicateKey {
+        key,
+        original: first.0.clone(),
+        original_line: first.1,
+        duplicate: path.to_path_buf(),
+        duplicate_line: line,
+    };
     for entry in &ast.body {
         let m = match entry {
             Entry::Term(t) => {
                 let line = lines.line_of(t.id.name);
+                if let Some(first) = seen.term_names.get(t.id.name) {
+                    errors.push(duplicate(format!("-{}", t.id.name), first, line));
+                    continue;
+                }
                 if let Some((msg_path, msg_line)) = seen.message_names.get(t.id.name) {
                     errors.push(BuildError::TermMessageCollision {
                         name: t.id.name.to_owned(),
@@ -259,14 +249,14 @@ fn to_messages(
                     });
                 }
                 seen.term_names
-                    .entry(t.id.name.to_owned())
-                    .or_insert_with(|| (path.to_path_buf(), line));
-                if !term_steps.contains_key(t.id.name) {
-                    term_steps.insert(t.id.name.to_owned(), find_steps(&t.value));
-                    for a in &t.attributes {
-                        term_steps
-                            .insert(format!("{}.{}", t.id.name, a.id.name), find_steps(&a.value));
-                    }
+                    .insert(t.id.name.to_owned(), (path.to_path_buf(), line));
+                term_steps.insert(t.id.name.to_owned(), find_steps(&t.value));
+                for a in &t.attributes {
+                    // The first one is used, if it's repeated.
+                    let name = format!("{}.{}", t.id.name, a.id.name);
+                    term_steps
+                        .entry(name)
+                        .or_insert_with(|| find_steps(&a.value));
                 }
                 continue;
             }
@@ -274,6 +264,10 @@ fn to_messages(
             _ => continue,
         };
         let m_line = lines.line_of(m.id.name);
+        if let Some(first) = seen.message_names.get(m.id.name) {
+            errors.push(duplicate(m.id.name.to_owned(), first, m_line));
+            continue;
+        }
         if let Some((term_path, term_line)) = seen.term_names.get(m.id.name) {
             errors.push(BuildError::TermMessageCollision {
                 name: m.id.name.to_owned(),
@@ -284,25 +278,16 @@ fn to_messages(
             });
         }
         seen.message_names
-            .entry(m.id.name.to_owned())
-            .or_insert_with(|| (path.to_path_buf(), m_line));
+            .insert(m.id.name.to_owned(), (path.to_path_buf(), m_line));
+        // fluent-bundle accepts a repeated attribute, but only uses the first one.
+        let start = messages.len();
         for msg in Message::parse(m, lines, &file) {
-            if deny_duplicate_keys {
-                let seen_key = msg.id.to_string();
-                if let Some((original, original_line)) = seen.messages.get(&seen_key) {
-                    errors.push(BuildError::DuplicateKey {
-                        key: msg.id.message.clone(),
-                        original: original.clone(),
-                        original_line: *original_line,
-                        duplicate: path.to_path_buf(),
-                        duplicate_line: msg.line,
-                    });
-                    continue;
-                }
-                seen.messages
-                    .insert(seen_key, (path.to_path_buf(), msg.line));
+            if let Some(first) = messages[start..].iter().find(|known| known.id == msg.id) {
+                let first = (path.to_path_buf(), first.line);
+                errors.push(duplicate(msg.id.message, &first, msg.line));
+            } else {
+                messages.push(msg);
             }
-            messages.push(msg);
         }
     }
     messages

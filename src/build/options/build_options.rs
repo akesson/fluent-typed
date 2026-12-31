@@ -62,12 +62,6 @@ pub struct BuildOptions {
     /// Defaults to `"msg_"`.
     pub(crate) prefix: String,
 
-    /// Whether to return an error if duplicate message keys are found
-    /// within the same language.
-    ///
-    /// Defaults to true.
-    pub(crate) deny_duplicate_keys: bool,
-
     /// How strictly the comments in your `.ftl` files are checked.
     ///
     /// Defaults to [`LintLevel::Warn`].
@@ -101,7 +95,6 @@ impl Default for BuildOptions {
             default_language: "en".to_string(),
             format: true,
             prefix: DEFAULT_PREFIX.to_string(),
-            deny_duplicate_keys: true,
             lint_level: LintLevel::default(),
             use_isolating: true,
             langneg: false,
@@ -165,13 +158,6 @@ impl BuildOptions {
     /// e.g. `"msg_"` produces `msg_hello_world()`. Defaults to `"msg_"`.
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.prefix = prefix.to_string();
-        self
-    }
-
-    /// Allow duplicate message keys within a language instead of failing the
-    /// build. Duplicates are denied by default.
-    pub fn with_allow_duplicate_keys(mut self) -> Self {
-        self.deny_duplicate_keys = false;
         self
     }
 

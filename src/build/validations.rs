@@ -104,10 +104,6 @@ impl Analyzed {
 
         for msg in &default.messages {
             let id = &msg.id;
-            // Only the first definition of a duplicated key is generated.
-            if !std::ptr::eq(default_patterns.by_id[&id.key()], msg) {
-                continue;
-            }
             let contract = Contract::of(msg);
             let mut missing_in: Vec<&str> = Vec::new();
             let mut compatible = true;

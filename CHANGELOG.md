@@ -17,7 +17,15 @@
   accessor of `welcome` now contains `let _ = Self::msg_greeting;`. If `welcome`
   is unused too, both are reported.
 
+### Removed
+- **Breaking:** `BuildOptions::with_allow_duplicate_keys`. It didn't work: a
+  message defined twice built, but loading the language panicked. Remove the call
+  and one of the definitions.
+
 ### Fixed
+- A term defined twice, or a message defined twice with different attributes,
+  built but made loading the language panic. Both are now a
+  `BuildError::DuplicateKey`, like any other duplicate (#61).
 - An accessor with both a `(String)` and an untyped argument didn't compile.
 - A `(Bool)` argument used outside a `[true]`/`[false]` selector in a
   *referenced* message, or in a term after a nested term, rendered as the text
@@ -43,7 +51,6 @@
   each select, the variant with the most counts. The
   build now skips it with a warning, and `new_external` / `validate_ftl` reject the
   file (`ContractViolation::TooComplex`) (#62).
-
 - A few KB of nested `{` or `(` in an external file overflowed the stack and
   aborted the app. `new_external`, `validate_ftl`, `L10nBundle::new` and the build
   now reject files that nest more than 100 levels deep (#63).

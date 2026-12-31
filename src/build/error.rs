@@ -19,10 +19,10 @@ pub enum BuildError {
         /// The underlying I/O error.
         source: io::Error,
     },
-    /// The same message is defined twice in one language. Allow it with
-    /// [`BuildOptions::with_allow_duplicate_keys`](crate::BuildOptions::with_allow_duplicate_keys).
+    /// The same message or term is defined twice in one language, or an attribute
+    /// is repeated inside one message.
     DuplicateKey {
-        /// The duplicated message id.
+        /// The duplicated message id, or term id with its `-`.
         key: String,
         /// The file with the first definition.
         original: PathBuf,
@@ -146,9 +146,14 @@ impl fmt::Display for BuildError {
                 } else {
                     format!("{}:{original_line}", original.display())
                 };
+                let kind = if key.starts_with('-') {
+                    "term"
+                } else {
+                    "message"
+                };
                 write!(
                     f,
-                    "{}:{duplicate_line}: message '{key}' is defined twice, first at {first}. \
+                    "{}:{duplicate_line}: {kind} '{key}' is defined twice, first at {first}. \
                      Remove or rename one.",
                     duplicate.display(),
                 )
