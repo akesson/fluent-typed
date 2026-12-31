@@ -37,10 +37,10 @@ build dependency doesn't:
 
 ```toml
 [dependencies]
-fluent-typed = { version = "0.10", features = ["langneg"] }
+fluent-typed = { version = "0.11", features = ["langneg"] }
 
 [build-dependencies]
-fluent-typed = { version = "0.10", features = ["build"] }
+fluent-typed = { version = "0.11", features = ["build"] }
 ```
 
 If you forget the feature, the build fails with an error that says to add it.

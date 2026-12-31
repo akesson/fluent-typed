@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
+
+### Upgrading from 0.10
+
+- If the build fails with "defined twice", remove one of the definitions. The
+  language panicked on load before.
+- If an accessor is gone (`no function or associated item named msg_…`), look for
+  the build warning "is not generated": it names the file and line to fix. The
+  accessor could show wrong text or panic in that language.
+- Remove calls to `with_allow_duplicate_keys`.
+- `new_external` and `validate_ftl` reject more files, for the same reasons.
 
 ### Added
 - An accessor takes the arguments of the messages its message references (#55).
@@ -10,8 +20,9 @@
   variables keep their type and come first. If the referenced messages' variables
   can't be combined (different types, an `(Element)` in one of them, or names such
   as `$user-name` and `$user_name` that become the same parameter), the message is
-  skipped with a warning naming both. Every locale is checked: a translation that needs another type for one
-  of these arguments, such as `NUMBER($name)` for a `(String)`, skips it too.
+  skipped with a warning naming both. Every locale is checked: a translation that
+  needs another type for one of these arguments, such as `NUMBER($name)` for a
+  `(String)`, skips it too.
 - A message that is only shown through another message, in any locale, no longer
   gets a "never used" compiler warning: with `welcome = { greeting }`, the
   accessor of `welcome` now contains `let _ = Self::msg_greeting;`. If `welcome`
@@ -31,9 +42,9 @@
   *referenced* message, or in a term after a nested term, rendered as the text
   `true` or `false`; a referenced selector that doesn't tell the values apart
   (neither key, or only one and on the default variant, as in
-  `[on] … *[false] …`) always picked its default. The build now skips the accessor with a warning, and `new_external` /
-  `validate_ftl` reject the file, as they already did for the accessor's own
-  message.
+  `[on] … *[false] …`) always picked its default. The build now skips the accessor
+  with a warning, and `new_external` / `validate_ftl` reject the file, as they
+  already did for the accessor's own message.
 - A `(String)` argument used in `NUMBER()`, in any locale, was shown as the text
   `NUMBER()`. The build now skips the accessor with a warning (#60).
 - In a term, a variable in one select variant was treated as following a nested
@@ -48,9 +59,9 @@
   stack and abort. It is now rejected.
 - A message with more than 100 placeables (`{ … }`), counting those of the
   messages and terms it references, never formats, so its accessor panicked. Of
-  each select, the variant with the most counts. The
-  build now skips it with a warning, and `new_external` / `validate_ftl` reject the
-  file (`ContractViolation::TooComplex`) (#62).
+  each select, the variant with the most counts. The build now skips it with a
+  warning, and `new_external` / `validate_ftl` reject the file
+  (`ContractViolation::TooComplex`) (#62).
 - A few KB of nested `{` or `(` in an external file overflowed the stack and
   aborted the app. `new_external`, `validate_ftl`, `L10nBundle::new` and the build
   now reject files that nest more than 100 levels deep (#63).

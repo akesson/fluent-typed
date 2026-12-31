@@ -86,10 +86,10 @@ build script:
 ```toml
 # Cargo.toml
 [dependencies]
-fluent-typed = "0.10"
+fluent-typed = "0.11"
 
 [build-dependencies]
-fluent-typed = { version = "0.10", features = ["build"] }
+fluent-typed = { version = "0.11", features = ["build"] }
 ```
 
 **2. Generate the code in `build.rs`:**
@@ -192,4 +192,4 @@ breaking changes, each called out in the
 [CHANGELOG](https://github.com/akesson/fluent-typed/blob/main/CHANGELOG.md). The runtime
 re-exports of `fluent-bundle` types (`FluentArgs`, `FluentValue`, `FluentNumber`)
 track that crate's own (pre-1.0) releases. Depend on a minor version
-(`fluent-typed = "0.10"`) and read the changelog before upgrading.
+(`fluent-typed = "0.11"`) and read the changelog before upgrading.

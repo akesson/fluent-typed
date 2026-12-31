@@ -188,10 +188,10 @@ impl BuildOptions {
     ///
     /// ```toml
     /// [dependencies]
-    /// fluent-typed = { version = "0.10", features = ["langneg"] }
+    /// fluent-typed = { version = "0.11", features = ["langneg"] }
     ///
     /// [build-dependencies]
-    /// fluent-typed = { version = "0.10", features = ["build"] }
+    /// fluent-typed = { version = "0.11", features = ["build"] }
     /// ```
     ///
     /// Forgetting the feature is a compile error that says so.
